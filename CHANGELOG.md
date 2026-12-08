@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.13
+
+- Slimmed Memivy's MCP tool descriptions by removing repeated guidance while keeping capture and search rules intact, reducing context overhead for connected assistants.
+- Clarified lexical-only retry guidance so connected assistants more reliably narrow overly strict keyword searches when semantic search is off or unavailable.
+
+After updating, reconnect Memivy's MCP server or refresh cached tool definitions in your AI app to load the slimmer descriptions. No changes to your global instructions or database are needed; the database stays on schema 3.
+
 ## 0.1.12
 
 - Connected assistants can save useful project decisions from task requests. Saved memories name the project and feature when known, and keep the supporting words in the source.
