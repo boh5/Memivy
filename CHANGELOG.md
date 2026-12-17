@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14
+
+- Return specific field-level validation diagnostics when an Agent tool call uses invalid arguments, helping models recover on the next step instead of retrying blindly.
+- Increase the single-turn Agent loop limit from 12 to 50 steps (with matching 600-second turn timeout, 8 MiB durable checkpoint cap, and oldest-first read-only wire compaction so long multi-step searches and edits stay within the context budget).
+
+This release keeps database schema 3; no database migration or reconfiguration is needed.
+
 ## 0.1.13
 
 - Slimmed Memivy's MCP tool descriptions by removing repeated guidance while keeping capture and search rules intact, reducing context overhead for connected assistants.

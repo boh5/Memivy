@@ -4,6 +4,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(super) const AGENT_CHECKPOINT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentOperation {
     pub operation_id: String,
@@ -298,7 +300,7 @@ impl MemoryStore {
         expected_revision: Option<&str>,
     ) -> Result<()> {
         let encoded = encode(&protocol)?;
-        if encoded.len() > 2 * 1024 * 1024 {
+        if encoded.len() > AGENT_CHECKPOINT_MAX_BYTES {
             return Err(DataError::Invalid);
         }
         let mut db = self.connection()?;

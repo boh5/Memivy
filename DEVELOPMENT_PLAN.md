@@ -1633,3 +1633,11 @@ No UI QA, native build or app launch was performed for this review. Verification
 - 前期在隔离目录用本机 Codex（GPT-6）完成 A/B/B+/C 消融及最终编译版验证：确认 Codex 默认延迟加载工具 schema，普通非记忆轮次仅增约 56 tokens；最终编译版在多方面拆查询（S1 3/3）、语义降级检索（S2 3/3）及真实编译 `memivy-mcp` + 临时 SQLite 端到端写入/仅关键词重试检索、明确不保存与一次性任务零写入上全部通过。独立代码与提示词审查发现的 4 项主要问题与 3 项次要问题均已修复，独立复审无剩余可操作发现。
 - 发布元数据（`v0.1.13`）、国际化、完整核心回归（`test:core-assets`，含 362 项 Rust 测试通过、3 项既有忽略、354 项 UI 测试、7 项启动器测试、格式、Clippy、构建、存储并发、故障恢复和真实 stdio MCP）与备份恢复（`verify_restore.py`）全部通过。本轮未改动依赖；`npm audit` 报告既有 4 项低风险（`katex`）和 1 项高风险（`dompurify <=3.4.18`）。
 - 本地正式 DMG 校验和、代码签名（ad-hoc）、全部 4 个 arm64 二进制、macOS 26.0 最低版本、更新归档 Minisign 公钥验签及包内 `memivy-mcp`（0.1.13，5,647 B）双协议回归全部通过。未在本机替换日常安装，正式版交互式安装、权限连续性、其他模型及用户验收未在本机执行。
+
+## 0.1.14 Agent 工具参数诊断与 50 步循环上限（2026-12-17）
+
+- 为对话 Agent 工具调用补充字段级参数与语义错误诊断（`diagnose_tool_arguments`），在 `DataError::Invalid` 时返回具体字段路径、缺失/未知字段、期望对象或数组结构、UUID 与范围约束，避免模型因笼统报错盲目重试耗尽轮次；同时区分 `read_conversation` 缺参/类型错误与跨会话隔离错误。
+- 将单轮 Agent 循环上限由 12 步提升至 50 步（同步调整单轮总时限至 600 秒、持久化检查点上限至 8 MiB 并把检查点超限归类为 `Failure::Budget`），并将请求视图压缩改为按交换从旧到新依次释放正文、省略结果与裁剪最旧纯读交换，保留近期多块 `read_memory` 证据、写入回执与已输出文本；数据库保持 schema 3，未改动依赖或 UI。
+- 独立代码审查确认并修复了集合名称按 trim 校验、`offset`/`manual_saves_offset` 上界、`read_memory` 非 `version` 视图不报矛盾 UUID 错误、旧纯读交换优先于近期正文裁剪以及检查点上限与分类；依用户要求跳过二次复审直接推进发布。
+- 发布元数据（`v0.1.14`）、国际化、完整核心回归（`test:core-assets`，含 369 项 Rust 测试通过、3 项既有忽略、354 项 UI 测试、7 项启动器测试、格式、Clippy、前端构建、存储并发、故障恢复与真实 stdio MCP）及备份恢复（`verify_restore.py`）全部通过。
+- 本地正式 DMG（`Memivy_0.1.14_aarch64.dmg`）校验和、代码签名（ad-hoc）、更新归档 Minisign 公钥验签通过。未在本机替换日常安装，正式版交互式安装、权限连续性、真实远程模型多轮实测及用户验收未在本机执行。
