@@ -142,11 +142,7 @@ impl MemoryStore {
         if execution.state != "processing" || execution.attempt_id != attempt {
             return Err(Failure::InvalidAnswer);
         }
-        let mut definitions = memory_read_tools();
-        definitions.push(memory_write_tool());
-        definitions.push(memory_merge_tool());
-        definitions.extend(collection_write_tools());
-        definitions.push(tools::function("undo_changes","Undo the requested earlier input's committed changes atomically. Match its receipts; no committed changes means nothing to undo. Never substitute an older success or current input. Conflicts change nothing. Report the result; never auto-redo.",json!({"input_id":{"type":"string"}})));
+        let definitions = agent_tool_definitions();
         let initial_budget = agent_context_budget(config, &definitions)
             .map_err(Failure::from)?
             .min(INITIAL_CONTEXT_BUDGET);
@@ -194,7 +190,17 @@ impl MemoryStore {
                 }
                 AgentEvent::Checkpoint(messages) => {
                     self.checkpoint_agent(input, attempt, messages)
-                        .map_err(data_probe)?;
+                        .map_err(|error| {
+                            if error == DataError::Invalid
+                                && encode(&messages).is_ok_and(|raw| {
+                                    raw.len() > agent_state::AGENT_CHECKPOINT_MAX_BYTES
+                                })
+                            {
+                                ProbeError::TooLarge
+                            } else {
+                                data_probe(error)
+                            }
+                        })?;
                     self.bind_agent_evidence(input, attempt, messages)
                         .map_err(data_probe)?;
                     on_update(false);
@@ -234,7 +240,17 @@ impl MemoryStore {
                             // commit into a newly persisted error/result.
                             agent_fence(&self.connection().map_err(data_probe)?, input, attempt)
                                 .map_err(data_probe)?;
-                            let mut rejected = json!({"error":error.to_string(),"applied":false});
+                            let error_message = match &error {
+                                DataError::Invalid => diagnose_tool_arguments(
+                                    &definitions,
+                                    &operation.name,
+                                    &operation.arguments,
+                                    input,
+                                )
+                                .unwrap_or_else(|| error.to_string()),
+                                _ => error.to_string(),
+                            };
+                            let mut rejected = json!({"error":error_message,"applied":false});
                             if operation.name == "write_memory"
                                 && matches!(error, DataError::Invalid | DataError::SourceAttribution)
                             {
@@ -378,7 +394,12 @@ impl MemoryStore {
                 result.result.ok_or(DataError::Integrity)
             }
             "read_conversation" => {
-                if op.arguments["conversation_id"] != self.agent_execution(input)?.conversation_id {
+                let Some(conversation_id) =
+                    op.arguments.get("conversation_id").and_then(Value::as_str)
+                else {
+                    return Err(DataError::Invalid);
+                };
+                if conversation_id != self.agent_execution(input)?.conversation_id {
                     return Err(DataError::Unavailable);
                 }
                 self.agent_read_tool(&op.name, &op.arguments)

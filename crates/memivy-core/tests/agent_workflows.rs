@@ -974,3 +974,162 @@ async fn saved_capture_quotes_require_reading_the_original_in_the_producing_requ
     assert_eq!(store.agent_input_receipts(&run.input_id).unwrap().len(), 1);
     assert_eq!(count(&store, "captures"), 1);
 }
+
+#[tokio::test]
+async fn malformed_tool_arguments_return_specific_schema_diagnostics_for_recovery() {
+    let (_dir, store, conversation) = setup();
+    let saved = store
+        .capture(&CaptureRequest {
+            request_id: id(),
+            text: "Project Atlas hit a serialization bug and fixed it in v2.".into(),
+            origin: Origin::User {
+                app: "QA".into(),
+                project: None,
+                uri: None,
+            },
+        })
+        .unwrap();
+    let run = begin(
+        &store,
+        &conversation,
+        "Did Project Atlas hit a bug and fix it?",
+        &[],
+    );
+    let expected_version = saved.version_id.clone();
+    let (config, _, server) = fixture(5, move |index, request| {
+        Response::stream(match index {
+            0 => call(
+                "bad-search",
+                "search_memories",
+                json!({
+                    "collection_id": null,
+                    "limit": 5,
+                    "offset": 0,
+                    "origin": null,
+                    "project": null,
+                    "queries": ["Atlas bug"],
+                    "since": null,
+                    "until": null
+                }),
+            ),
+            1 => {
+                let result = last_content(request);
+                assert_eq!(result["applied"], false);
+                let error = result["error"].as_str().unwrap();
+                assert!(error.contains("'queries[0]'"), "{error}");
+                assert!(error.contains("{keywords, text}"), "{error}");
+                assert!(error.contains("got string"), "{error}");
+                call(
+                    "bad-read-conv",
+                    "read_conversation",
+                    json!({"after_seq": 0, "limit": 5}),
+                )
+            }
+            2 => {
+                let result = last_content(request);
+                assert_eq!(result["applied"], false);
+                let error = result["error"].as_str().unwrap();
+                assert!(
+                    error.contains("missing required field 'conversation_id'"),
+                    "{error}"
+                );
+                call(
+                    "good-search",
+                    "search_memories",
+                    json!({
+                        "collection_id": null,
+                        "limit": 5,
+                        "offset": 0,
+                        "origin": null,
+                        "project": null,
+                        "queries": [{"text": "Project Atlas bug fix", "keywords": ["Atlas", "bug"]}],
+                        "since": null,
+                        "until": null
+                    }),
+                )
+            }
+            3 => {
+                let result = last_content(request);
+                assert_eq!(result["items"][0]["memory_id"], saved.memory_id);
+                text(&format!(
+                    "Project Atlas hit a serialization bug and fixed it in v2 ([source](memivy://source/version/{expected_version}))."
+                ))
+            }
+            _ => suggestions(),
+        })
+    });
+    store
+        .run_discussion(&config, &run.input_id, &run.attempt_id, "en", |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        store
+            .turn(&run.input_id)
+            .unwrap()
+            .assistant
+            .text
+            .contains("fixed it in v2")
+    );
+}
+
+#[tokio::test]
+async fn agent_loop_supports_more_than_12_steps_and_enforces_50_step_limit() {
+    let (_dir, store, conversation) = setup();
+    let run_ok = begin(&store, &conversation, "Run a multi-step check.", &[]);
+    // 15 sequential tool calls (16 model turns + 1 follow-up request) exceed the old 12-step limit.
+    let (config_ok, requests_ok, server_ok) = fixture(17, |index, _| {
+        Response::stream(match index {
+            0..=14 => call(
+                &format!("step-{index}"),
+                "list_memories",
+                json!({"collection_id": null, "offset": 0, "limit": 5}),
+            ),
+            15 => text("Completed after 15 tool steps."),
+            _ => suggestions(),
+        })
+    });
+    store
+        .run_discussion(
+            &config_ok,
+            &run_ok.input_id,
+            &run_ok.attempt_id,
+            "en",
+            |_| {},
+        )
+        .await
+        .unwrap();
+    server_ok.join().unwrap();
+    assert_eq!(requests_ok.lock().unwrap().len(), 17);
+    assert_eq!(
+        store.turn(&run_ok.input_id).unwrap().assistant.text,
+        "Completed after 15 tool steps."
+    );
+
+    // Exhausting all 50 model steps in one turn returns Failure::Budget.
+    let run_cap = begin(
+        &store,
+        &conversation,
+        "Loop until the step limit is reached.",
+        &[],
+    );
+    let (config_cap, requests_cap, server_cap) = fixture(50, |index, _| {
+        Response::stream(call(
+            &format!("cap-{index}"),
+            "list_memories",
+            json!({"collection_id": null, "offset": 0, "limit": 5}),
+        ))
+    });
+    let result = store
+        .run_discussion(
+            &config_cap,
+            &run_cap.input_id,
+            &run_cap.attempt_id,
+            "en",
+            |_| {},
+        )
+        .await;
+    server_cap.join().unwrap();
+    assert!(matches!(result, Err(Failure::Budget)));
+    assert_eq!(requests_cap.lock().unwrap().len(), 50);
+}

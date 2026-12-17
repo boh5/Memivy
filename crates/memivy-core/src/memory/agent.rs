@@ -808,12 +808,25 @@ pub(super) fn memory_merge_tool() -> ToolDefinition {
     )
 }
 
+pub(super) fn agent_tool_definitions() -> Vec<ToolDefinition> {
+    let mut definitions = memory_read_tools();
+    definitions.push(memory_write_tool());
+    definitions.push(memory_merge_tool());
+    definitions.extend(collection_write_tools());
+    definitions.push(tools::function(
+        "undo_changes",
+        "Undo the requested earlier input's committed changes atomically. Match its receipts; no committed changes means nothing to undo. Never substitute an older success or current input. Conflicts change nothing. Report the result; never auto-redo.",
+        json!({"input_id":{"type":"string"}}),
+    ));
+    definitions
+}
+
 // UTF-8 bytes are a deliberately conservative upper bound on input token usage.
 // These are internal execution limits, not a second model-settings surface.
 pub(super) const CONTEXT_TOKENS: usize = 65_536;
 pub(super) const OUTPUT_RESERVE: usize = 8192;
 pub(super) const INITIAL_CONTEXT_BUDGET: usize = 48_000;
-pub(super) const MAX_MODEL_STEPS: usize = 12;
+pub(super) const MAX_MODEL_STEPS: usize = 50;
 
 pub(super) enum AgentEvent<'a> {
     Text(&'a str),
@@ -852,7 +865,7 @@ pub(super) async fn run_memory_agent(
     let invalid = |_| ProbeError::InvalidResponse;
     let mut messages = protocol::decode(&messages).map_err(invalid)?;
     let budget = agent_context_budget(config, tool_defs)?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
     for _ in 0..MAX_MODEL_STEPS {
         // Replay committed effects after a restart before asking for another plan.
         if let Some(index) = messages
@@ -882,63 +895,7 @@ pub(super) async fn run_memory_agent(
         }
         let mut wire: Vec<Message> = messages.iter().map(|m| m.message.clone()).collect();
         callback(AgentEvent::BeforeRequest(&mut wire))?;
-        // Release only re-readable evidence in the request view; preserve checkpoints.
-        for index in 0..wire.len().saturating_sub(1) {
-            if json!(wire).to_string().len() <= budget {
-                break;
-            }
-            if protocol::is_result(&wire[index]) {
-                protocol::edit_context(&mut wire[index], |content| {
-                    if let Ok(mut value) = serde_json::from_str::<Value>(content) {
-                        release_evidence_text(&mut value);
-                        *content = value.to_string();
-                    }
-                    Ok(())
-                })
-                .map_err(invalid)?;
-            }
-        }
-        // A growing tool catalog must not make long, paged reads fail solely
-        // because earlier re-readable directories remain in the request. Keep
-        // their calls and the durable checkpoint, and identify exactly how to
-        // reread each omitted result. Never discard mutation receipts here.
-        let read_calls: Vec<_> = wire
-            .iter()
-            .flat_map(protocol::calls)
-            .filter(|call| {
-                matches!(
-                    call.function.name.as_str(),
-                    "search_memories"
-                        | "list_memories"
-                        | "read_memory"
-                        | "read_conversation"
-                        | "list_collections"
-                        | "read_collection"
-                )
-            })
-            .cloned()
-            .collect();
-        for index in 0..wire.len().saturating_sub(1) {
-            if json!(wire).to_string().len() <= budget {
-                break;
-            }
-            if let Some(call) = read_calls
-                .iter()
-                .find(|call| protocol::answered(&wire[index], call))
-            {
-                protocol::edit_context(&mut wire[index], |content| {
-                    let omitted = json!({
-                        "result_omitted_for_budget":true,
-                        "read_again":{"name":call.function.name,"arguments":call.function.arguments},
-                        "note":"This earlier read result is omitted from the current request. Read it again if its details are needed; omitted contents do not establish absence or count as visible body evidence."
-                    }).to_string();
-                    if omitted.len() < content.len() {
-                        *content = omitted;
-                    }
-                    Ok(())
-                }).map_err(invalid)?;
-            }
-        }
+        compact_wire_for_budget(&mut wire, budget).map_err(invalid)?;
         if json!(wire).to_string().len() > budget {
             return Err(ProbeError::TooLarge);
         }
@@ -983,6 +940,175 @@ pub(super) async fn run_memory_agent(
         }
     }
     Err(ProbeError::TooLarge)
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search_memories"
+            | "list_memories"
+            | "read_memory"
+            | "read_conversation"
+            | "list_collections"
+            | "read_collection"
+    )
+}
+
+fn release_result_evidence(message: &mut Message) -> Result<()> {
+    if protocol::is_result(message) {
+        protocol::edit_context(message, |content| {
+            if let Ok(mut value) = serde_json::from_str::<Value>(content) {
+                release_evidence_text(&mut value);
+                *content = value.to_string();
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn omit_read_result(message: &mut Message, read_calls: &[tools::ToolCall]) -> Result<()> {
+    if let Some(call) = read_calls
+        .iter()
+        .find(|call| protocol::answered(message, call))
+    {
+        protocol::edit_context(message, |content| {
+            let omitted = json!({
+                "result_omitted_for_budget":true,
+                "read_again":{"name":call.function.name,"arguments":call.function.arguments},
+                "note":"This earlier read result is omitted from the current request. Read it again if its details are needed; omitted contents do not establish absence or count as visible body evidence."
+            })
+            .to_string();
+            if omitted.len() < content.len() {
+                *content = omitted;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn is_droppable_read_exchange(wire: &[Message], start: usize, end: usize) -> bool {
+    let Message::Assistant { content, .. } = &wire[start] else {
+        return false;
+    };
+    let has_text = content
+        .iter()
+        .any(|part| matches!(part, model::AssistantContent::Text(text) if !text.text.is_empty()));
+    if has_text {
+        return false;
+    }
+    let calls: Vec<_> = protocol::calls(&wire[start]).collect();
+    if calls.is_empty()
+        || !calls
+            .iter()
+            .all(|call| is_read_only_tool(&call.function.name))
+    {
+        return false;
+    }
+    if end != start + calls.len() || end + 1 >= wire.len() {
+        return false;
+    }
+    let all_results = wire[start + 1..=end].iter().all(|message| {
+        matches!(
+            message,
+            Message::User { content }
+                if !content.is_empty()
+                    && content.iter().all(|part| matches!(
+                        part,
+                        model::UserContent::ToolResult(result)
+                            if calls.iter().any(|call| call.id == result.call)
+                    ))
+        )
+    });
+    let all_answered = calls.iter().all(|call| {
+        wire[start + 1..=end]
+            .iter()
+            .any(|message| protocol::answered(message, call))
+    });
+    all_results && all_answered
+}
+
+fn tail_exchange_start(wire: &[Message]) -> usize {
+    wire.iter()
+        .rposition(|message| matches!(message, Message::Assistant { .. }))
+        .unwrap_or_else(|| wire.len().saturating_sub(1))
+}
+
+/// Compact the request view oldest-to-newest before touching newer exchanges,
+/// so ancient small read exchanges are drained before stripping recent multi-chunk
+/// `read_memory` evidence needed for edits. Durable checkpoints, mutation receipts,
+/// streamed assistant text, and the latest exchange are preserved.
+fn compact_wire_for_budget(wire: &mut Vec<Message>, budget: usize) -> Result<()> {
+    let mut index = 0;
+    while json!(&*wire).to_string().len() > budget {
+        let tail_start = tail_exchange_start(wire);
+        if index >= tail_start {
+            break;
+        }
+        if matches!(wire[index], Message::Assistant { .. }) {
+            let calls: Vec<_> = protocol::calls(&wire[index]).cloned().collect();
+            let mut end = index;
+            while end + 1 < tail_start
+                && calls
+                    .iter()
+                    .any(|call| protocol::answered(&wire[end + 1], call))
+            {
+                end += 1;
+            }
+            for result_index in (index + 1)..=end {
+                if json!(&*wire).to_string().len() <= budget {
+                    return Ok(());
+                }
+                release_result_evidence(&mut wire[result_index])?;
+            }
+            let read_calls: Vec<_> = calls
+                .into_iter()
+                .filter(|call| is_read_only_tool(&call.function.name))
+                .collect();
+            for result_index in (index + 1)..=end {
+                if json!(&*wire).to_string().len() <= budget {
+                    return Ok(());
+                }
+                omit_read_result(&mut wire[result_index], &read_calls)?;
+            }
+            if json!(&*wire).to_string().len() > budget
+                && is_droppable_read_exchange(wire, index, end)
+            {
+                wire.drain(index..=end);
+                continue;
+            }
+            index = end + 1;
+        } else {
+            release_result_evidence(&mut wire[index])?;
+            index += 1;
+        }
+    }
+    if json!(&*wire).to_string().len() <= budget {
+        return Ok(());
+    }
+    // Fallback for a multi-call tail exchange whose non-final results exceed budget.
+    let tail_start = tail_exchange_start(wire);
+    let tail_read_calls: Vec<_> = wire
+        .get(tail_start)
+        .into_iter()
+        .flat_map(protocol::calls)
+        .filter(|call| is_read_only_tool(&call.function.name))
+        .cloned()
+        .collect();
+    for result_index in (tail_start + 1)..wire.len().saturating_sub(1) {
+        if json!(&*wire).to_string().len() <= budget {
+            return Ok(());
+        }
+        release_result_evidence(&mut wire[result_index])?;
+    }
+    for result_index in (tail_start + 1)..wire.len().saturating_sub(1) {
+        if json!(&*wire).to_string().len() <= budget {
+            return Ok(());
+        }
+        omit_read_result(&mut wire[result_index], &tail_read_calls)?;
+    }
+    Ok(())
 }
 
 fn release_evidence_text(value: &mut Value) {
@@ -1041,6 +1167,828 @@ fn redact_unavailable(db: &rusqlite::Connection, value: &mut Value) -> Result<()
         _ => {}
     }
     Ok(())
+}
+
+const MAX_TOOL_DIAGNOSTIC_ISSUES: usize = 4;
+
+/// Explains why a rejected agent tool call failed `DataError::Invalid` so the
+/// model can repair malformed arguments on the next step instead of guessing.
+pub(super) fn diagnose_tool_arguments(
+    definitions: &[ToolDefinition],
+    name: &str,
+    arguments: &Value,
+    current_input_id: &str,
+) -> Option<String> {
+    let Some(definition) = definitions.iter().find(|d| d.name == name) else {
+        let available: Vec<_> = definitions.iter().map(|d| d.name.as_str()).collect();
+        return Some(format!(
+            "Unknown tool '{name}'. Available tools: {}.",
+            available.join(", ")
+        ));
+    };
+    let mut issues = Vec::new();
+    validate_schema_value(name, "", &definition.parameters, arguments, &mut issues);
+    if issues.len() < MAX_TOOL_DIAGNOSTIC_ISSUES {
+        validate_tool_semantics(name, arguments, current_input_id, &mut issues);
+    }
+    if issues.is_empty() {
+        return None;
+    }
+    issues.truncate(MAX_TOOL_DIAGNOSTIC_ISSUES);
+    Some(format!(
+        "Invalid arguments for '{name}': {}.",
+        issues.join("; ")
+    ))
+}
+
+fn field_label(path: &str) -> String {
+    if path.is_empty() {
+        "arguments".into()
+    } else {
+        format!("'{path}'")
+    }
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn schema_types(schema: &Value) -> Vec<&str> {
+    match schema.get("type") {
+        Some(Value::String(ty)) => vec![ty.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    }
+}
+
+fn matches_schema_type(value: &Value, ty: &str) -> bool {
+    match ty {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn sorted_schema_keys(schema: &Value, key: &str) -> Vec<String> {
+    let mut keys: Vec<String> = match schema.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Object(map)) => map.keys().cloned().collect(),
+        _ => vec![],
+    };
+    keys.sort();
+    keys
+}
+
+fn describe_object_shape(schema: &Value) -> String {
+    let required = sorted_schema_keys(schema, "required");
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        let keys = if required.is_empty() {
+            sorted_schema_keys(schema, "properties")
+        } else {
+            required
+        };
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                if let Some(allowed) = props
+                    .get(key)
+                    .and_then(|prop| prop.get("enum"))
+                    .and_then(Value::as_array)
+                    && allowed.len() == 1
+                {
+                    format!("{key}: {}", allowed[0])
+                } else {
+                    key.clone()
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            return format!("{{{}}}", parts.join(", "));
+        }
+    }
+    "object".into()
+}
+
+fn describe_expected(schema: &Value) -> String {
+    let types = schema_types(schema);
+    if types.len() == 1 {
+        return match types[0] {
+            "object" => {
+                let required = sorted_schema_keys(schema, "required");
+                if !required.is_empty() {
+                    format!("an object with required fields {{{}}}", required.join(", "))
+                } else {
+                    "an object".into()
+                }
+            }
+            "array" => match schema.get("items") {
+                Some(items) => {
+                    let item_types = schema_types(items);
+                    if item_types == ["object"] {
+                        format!("an array of objects {}", describe_object_shape(items))
+                    } else if item_types == ["string"] {
+                        "an array of strings".into()
+                    } else if item_types == ["integer"] {
+                        "an array of integers".into()
+                    } else {
+                        "an array".into()
+                    }
+                }
+                None => "an array".into(),
+            },
+            "string" => "a string".into(),
+            "integer" => "an integer".into(),
+            "boolean" => "a boolean".into(),
+            "number" => "a number".into(),
+            "null" => "null".into(),
+            other => other.into(),
+        };
+    }
+    if !types.is_empty() {
+        return types
+            .iter()
+            .map(|ty| match *ty {
+                "string" => "a string",
+                "integer" => "an integer",
+                "object" => "an object",
+                "array" => "an array",
+                "boolean" => "a boolean",
+                "number" => "a number",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(" or ");
+    }
+    "a valid value".into()
+}
+
+fn field_is_optional_in_rust(
+    tool: &str,
+    path: &str,
+    field: &str,
+    prop_schema: Option<&Value>,
+) -> bool {
+    if tool == "write_memory" && path.is_empty() && field == "initial_collections" {
+        return true;
+    }
+    prop_schema.is_some_and(|schema| schema_types(schema).contains(&"null"))
+}
+
+fn truncate_key(key: &str) -> String {
+    if key.len() <= 64 {
+        return key.to_owned();
+    }
+    let mut end = 64;
+    while !key.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &key[..end])
+}
+
+fn validate_schema_value(
+    tool: &str,
+    path: &str,
+    schema: &Value,
+    value: &Value,
+    issues: &mut Vec<String>,
+) {
+    if issues.len() >= MAX_TOOL_DIAGNOSTIC_ISSUES {
+        return;
+    }
+    let label = field_label(path);
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) {
+        let mut branch_results: Vec<Vec<String>> = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let mut branch_issues = Vec::new();
+            validate_schema_value(tool, path, branch, value, &mut branch_issues);
+            if branch_issues.is_empty() {
+                return;
+            }
+            branch_results.push(branch_issues);
+        }
+        if let Some(kind) = value.as_object().and_then(|obj| obj.get("kind")) {
+            for (branch, branch_issues) in branches.iter().zip(branch_results) {
+                let matches_kind = branch
+                    .get("properties")
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|k| k.get("enum"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|allowed| allowed.contains(kind));
+                if matches_kind {
+                    issues.extend(
+                        branch_issues
+                            .into_iter()
+                            .take(MAX_TOOL_DIAGNOSTIC_ISSUES - issues.len()),
+                    );
+                    return;
+                }
+            }
+        }
+        let shapes: Vec<String> = branches.iter().map(describe_object_shape).collect();
+        issues.push(format!(
+            "{label} must be an object matching one of: {}, got {}",
+            shapes.join(" or "),
+            json_type(value)
+        ));
+        return;
+    }
+
+    let types = schema_types(schema);
+    if !types.is_empty() && !types.iter().any(|ty| matches_schema_type(value, ty)) {
+        issues.push(format!(
+            "{label} must be {}, got {}",
+            describe_expected(schema),
+            json_type(value)
+        ));
+        return;
+    }
+
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+        && !allowed.contains(value)
+    {
+        let choices: Vec<String> = allowed.iter().map(Value::to_string).collect();
+        issues.push(format!("{label} must be one of [{}]", choices.join(", ")));
+        return;
+    }
+
+    match value {
+        Value::Object(obj) => {
+            let props = schema.get("properties").and_then(Value::as_object);
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+                && let Some(props) = props
+            {
+                let mut allowed: Vec<&str> = props.keys().map(String::as_str).collect();
+                allowed.sort();
+                let mut keys: Vec<&String> = obj.keys().collect();
+                keys.sort();
+                for key in keys {
+                    if !props.contains_key(key) {
+                        let shown = truncate_key(key);
+                        let field_path = if path.is_empty() {
+                            shown
+                        } else {
+                            format!("{path}.{shown}")
+                        };
+                        issues.push(format!(
+                            "unknown field '{field_path}'; allowed fields: {}",
+                            allowed.join(", ")
+                        ));
+                        if issues.len() >= MAX_TOOL_DIAGNOSTIC_ISSUES {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                let mut req_keys: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
+                req_keys.sort();
+                for key in req_keys {
+                    if obj.contains_key(key) {
+                        continue;
+                    }
+                    let prop_schema = props.and_then(|map| map.get(key));
+                    if field_is_optional_in_rust(tool, path, key, prop_schema) {
+                        continue;
+                    }
+                    let field_path = if path.is_empty() {
+                        key.to_owned()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    issues.push(format!("missing required field '{field_path}'"));
+                    if issues.len() >= MAX_TOOL_DIAGNOSTIC_ISSUES {
+                        return;
+                    }
+                }
+            }
+            if let Some(props) = props {
+                let mut prop_keys: Vec<&String> = props.keys().collect();
+                prop_keys.sort();
+                for key in prop_keys {
+                    if let Some(child) = obj.get(key) {
+                        let child_path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        validate_schema_value(tool, &child_path, &props[key], child, issues);
+                        if issues.len() >= MAX_TOOL_DIAGNOSTIC_ISSUES {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
+                && (items.len() as u64) < min
+            {
+                issues.push(format!(
+                    "{label} must contain at least {min} item(s), got {}",
+                    items.len()
+                ));
+            }
+            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
+                && (items.len() as u64) > max
+            {
+                issues.push(format!(
+                    "{label} must contain at most {max} item(s), got {}",
+                    items.len()
+                ));
+            }
+            if let Some(item_schema) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    let child_path = format!("{path}[{index}]");
+                    validate_schema_value(tool, &child_path, item_schema, item, issues);
+                    if issues.len() >= MAX_TOOL_DIAGNOSTIC_ISSUES {
+                        return;
+                    }
+                }
+            }
+        }
+        Value::Number(number) => {
+            if number.as_u64().is_some_and(|u| u > i64::MAX as u64) {
+                issues.push(format!("{label} exceeds maximum integer range"));
+                return;
+            }
+            if let Some(val) = number
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| number.as_u64().map(i128::from))
+            {
+                if let Some(min) = schema.get("minimum").and_then(|v| {
+                    v.as_i64()
+                        .map(i128::from)
+                        .or_else(|| v.as_u64().map(i128::from))
+                }) && val < min
+                {
+                    issues.push(format!("{label} must be >= {min}, got {val}"));
+                }
+                if let Some(max) = schema.get("maximum").and_then(|v| {
+                    v.as_i64()
+                        .map(i128::from)
+                        .or_else(|| v.as_u64().map(i128::from))
+                }) && val > max
+                {
+                    issues.push(format!("{label} must be <= {max}, got {val}"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_uuid(path: &str, value: Option<&str>, issues: &mut Vec<String>) {
+    if let Some(text) = value
+        && uuid::Uuid::parse_str(text).is_err()
+    {
+        issues.push(format!("'{path}' must be a valid UUID"));
+    }
+}
+
+fn check_non_empty_text(
+    path: &str,
+    value: Option<&str>,
+    max_bytes: usize,
+    issues: &mut Vec<String>,
+) {
+    let Some(text) = value else {
+        return;
+    };
+    if text.trim().is_empty() {
+        issues.push(format!("'{path}' must not be empty"));
+    } else if text.len() > max_bytes {
+        issues.push(format!(
+            "'{path}' exceeds {max_bytes} UTF-8 bytes ({} bytes)",
+            text.len()
+        ));
+    }
+}
+
+fn check_uuid_list(path: &str, values: Option<&Vec<Value>>, issues: &mut Vec<String>) {
+    let Some(items) = values else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut duplicate = false;
+    for (index, item) in items.iter().enumerate() {
+        if let Some(id) = item.as_str() {
+            check_uuid(&format!("{path}[{index}]"), Some(id), issues);
+            if !seen.insert(id) {
+                duplicate = true;
+            }
+        }
+    }
+    if duplicate {
+        issues.push(format!("'{path}' must not contain duplicate IDs"));
+    }
+}
+
+fn validate_parts_semantics(
+    arguments: &Value,
+    excluded_source_id: Option<&str>,
+    issues: &mut Vec<String>,
+) {
+    let Some(parts) = arguments.get("parts").and_then(Value::as_array) else {
+        return;
+    };
+    if parts.is_empty() {
+        return;
+    }
+    let mut total_bytes = 0usize;
+    let mut non_empty = false;
+    let mut unique_sources = std::collections::BTreeSet::new();
+    for (part_index, part) in parts.iter().enumerate() {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            total_bytes = total_bytes.saturating_add(text.len());
+            if !text.trim().is_empty() {
+                non_empty = true;
+            }
+        }
+        if let Some(sources) = part.get("sources").and_then(Value::as_array) {
+            for (source_index, source) in sources.iter().enumerate() {
+                if let Some(source_id) = source.get("source_id").and_then(Value::as_str) {
+                    check_uuid(
+                        &format!("parts[{part_index}].sources[{source_index}].source_id"),
+                        Some(source_id),
+                        issues,
+                    );
+                    if excluded_source_id != Some(source_id) {
+                        unique_sources.insert(source_id);
+                    }
+                }
+                if let Some(quote) = source.get("quote").and_then(Value::as_str)
+                    && quote.len() > 3000
+                {
+                    issues.push(format!(
+                        "'parts[{part_index}].sources[{source_index}].quote' exceeds 3000 UTF-8 bytes ({} bytes)",
+                        quote.len()
+                    ));
+                }
+            }
+        }
+    }
+    if !non_empty {
+        issues.push("'parts' combined text must not be empty".into());
+    } else if total_bytes > 128 * 1024 {
+        issues.push(format!(
+            "'parts' combined text exceeds 131072 UTF-8 bytes ({total_bytes} bytes)"
+        ));
+    }
+    if unique_sources.len() > 16 {
+        issues.push(format!(
+            "'parts' cites more than 16 distinct sources ({} sources)",
+            unique_sources.len()
+        ));
+    }
+}
+
+fn validate_tool_semantics(
+    tool: &str,
+    arguments: &Value,
+    current_input_id: &str,
+    issues: &mut Vec<String>,
+) {
+    match tool {
+        "search_memories" => {
+            if let Some(queries) = arguments.get("queries").and_then(Value::as_array) {
+                for (index, query) in queries.iter().enumerate() {
+                    check_non_empty_text(
+                        &format!("queries[{index}].text"),
+                        query.get("text").and_then(Value::as_str),
+                        512,
+                        issues,
+                    );
+                    if let Some(keywords) = query.get("keywords").and_then(Value::as_array) {
+                        let mut total_bytes = 0usize;
+                        for (kw_index, kw) in keywords.iter().enumerate() {
+                            if let Some(text) = kw.as_str() {
+                                if text.trim().is_empty() {
+                                    issues.push(format!(
+                                        "'queries[{index}].keywords[{kw_index}]' must not be empty"
+                                    ));
+                                }
+                                total_bytes = total_bytes.saturating_add(text.len());
+                            }
+                        }
+                        if total_bytes > 512 {
+                            issues.push(format!(
+                                "'queries[{index}].keywords' combined length exceeds 512 UTF-8 bytes ({total_bytes} bytes)"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(project) = arguments.get("project").and_then(Value::as_str)
+                && project.len() > 200
+            {
+                issues.push(format!(
+                    "'project' exceeds 200 UTF-8 bytes ({} bytes)",
+                    project.len()
+                ));
+            }
+            if let (Some(since), Some(until)) = (
+                arguments.get("since").and_then(Value::as_i64),
+                arguments.get("until").and_then(Value::as_i64),
+            ) && since > until
+            {
+                issues.push("'since' must be <= 'until'".into());
+            }
+            if let Some(offset) = arguments.get("offset").and_then(Value::as_u64)
+                && offset > 100_000
+            {
+                issues.push(format!("'offset' must be <= 100000, got {offset}"));
+            }
+            check_uuid(
+                "collection_id",
+                arguments.get("collection_id").and_then(Value::as_str),
+                issues,
+            );
+        }
+        "list_collections" => {
+            if let Some(offset) = arguments.get("offset").and_then(Value::as_u64)
+                && offset > 10_000
+            {
+                issues.push(format!("'offset' must be <= 10000, got {offset}"));
+            }
+            if let Some(query) = arguments.get("query").and_then(Value::as_str)
+                && query.len() > 240
+            {
+                issues.push(format!(
+                    "'query' exceeds 240 UTF-8 bytes ({} bytes)",
+                    query.len()
+                ));
+            }
+            check_uuid(
+                "memory_id",
+                arguments.get("memory_id").and_then(Value::as_str),
+                issues,
+            );
+        }
+        "read_collection" => {
+            check_uuid(
+                "collection_id",
+                arguments.get("collection_id").and_then(Value::as_str),
+                issues,
+            );
+        }
+        "list_memories" => {
+            if let Some(offset) = arguments.get("offset").and_then(Value::as_u64)
+                && offset > 1_000_000
+            {
+                issues.push(format!("'offset' must be <= 1000000, got {offset}"));
+            }
+            check_uuid(
+                "collection_id",
+                arguments.get("collection_id").and_then(Value::as_str),
+                issues,
+            );
+        }
+        "read_memory" => {
+            check_uuid(
+                "memory_id",
+                arguments.get("memory_id").and_then(Value::as_str),
+                issues,
+            );
+            let view = arguments.get("view").and_then(Value::as_str).unwrap_or("");
+            if matches!(view, "current" | "originals" | "history" | "version") {
+                let version_id = arguments.get("version_id").and_then(Value::as_str);
+                if view != "version" && version_id.is_some() {
+                    issues.push("'version_id' must be null unless 'view' is \"version\"".into());
+                }
+                if view == "version" {
+                    if version_id.is_none() {
+                        issues.push("'version_id' is required when 'view' is \"version\"".into());
+                    } else {
+                        check_uuid("version_id", version_id, issues);
+                    }
+                }
+                if matches!(view, "current" | "version")
+                    && arguments.get("offset").and_then(Value::as_u64) != Some(0)
+                {
+                    issues.push(
+                        "'offset' must be 0 when 'view' is \"current\" or \"version\"".into(),
+                    );
+                }
+                if view == "history"
+                    && arguments.get("start_char").and_then(Value::as_u64) != Some(0)
+                {
+                    issues.push("'start_char' must be 0 when 'view' is \"history\"".into());
+                }
+            }
+        }
+        "read_conversation" => {
+            if let Some(offset) = arguments.get("manual_saves_offset").and_then(Value::as_u64)
+                && offset > i64::MAX as u64 - 20
+            {
+                issues.push("'manual_saves_offset' exceeds maximum integer range".into());
+            }
+        }
+        "write_memory" => {
+            check_non_empty_text(
+                "title",
+                arguments.get("title").and_then(Value::as_str),
+                200,
+                issues,
+            );
+            let destination = arguments.get("destination");
+            let is_existing = destination
+                .and_then(|d| d.get("kind"))
+                .and_then(Value::as_str)
+                == Some("existing");
+            let expected_version = destination
+                .and_then(|d| d.get("expected_version"))
+                .and_then(Value::as_str);
+            if is_existing {
+                check_uuid(
+                    "destination.memory_id",
+                    destination
+                        .and_then(|d| d.get("memory_id"))
+                        .and_then(Value::as_str),
+                    issues,
+                );
+                check_uuid("destination.expected_version", expected_version, issues);
+                if arguments
+                    .get("initial_collections")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+                {
+                    issues.push(
+                        "'initial_collections' is only allowed when 'destination.kind' is \"new\"; use update_collection_members for existing memories".into(),
+                    );
+                }
+            }
+            if let Some(initial) = arguments
+                .get("initial_collections")
+                .and_then(Value::as_array)
+            {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut duplicate = false;
+                for (index, item) in initial.iter().enumerate() {
+                    if let Some(collection_id) = item.get("id").and_then(Value::as_str) {
+                        check_uuid(
+                            &format!("initial_collections[{index}].id"),
+                            Some(collection_id),
+                            issues,
+                        );
+                        if !seen.insert(collection_id) {
+                            duplicate = true;
+                        }
+                    }
+                }
+                if duplicate {
+                    issues.push(
+                        "'initial_collections' must not contain duplicate collection IDs".into(),
+                    );
+                }
+            }
+            validate_parts_semantics(arguments, expected_version, issues);
+        }
+        "merge_memories" => {
+            let target_memory_id = arguments.get("target_memory_id").and_then(Value::as_str);
+            let source_memory_id = arguments.get("source_memory_id").and_then(Value::as_str);
+            let target_version = arguments.get("target_version").and_then(Value::as_str);
+            check_uuid("target_memory_id", target_memory_id, issues);
+            check_uuid("target_version", target_version, issues);
+            check_uuid("source_memory_id", source_memory_id, issues);
+            check_uuid(
+                "source_version",
+                arguments.get("source_version").and_then(Value::as_str),
+                issues,
+            );
+            if target_memory_id.is_some() && target_memory_id == source_memory_id {
+                issues.push("'source_memory_id' must differ from 'target_memory_id'".into());
+            }
+            check_non_empty_text(
+                "title",
+                arguments.get("title").and_then(Value::as_str),
+                200,
+                issues,
+            );
+            check_non_empty_text(
+                "reason",
+                arguments.get("reason").and_then(Value::as_str),
+                240,
+                issues,
+            );
+            validate_parts_semantics(arguments, target_version, issues);
+        }
+        "create_collection" => {
+            check_non_empty_text(
+                "name",
+                arguments.get("name").and_then(Value::as_str).map(str::trim),
+                240,
+                issues,
+            );
+            if let Some(desc) = arguments.get("description").and_then(Value::as_str)
+                && desc.len() > 2400
+            {
+                issues.push(format!(
+                    "'description' exceeds 2400 UTF-8 bytes ({} bytes)",
+                    desc.len()
+                ));
+            }
+            check_uuid_list(
+                "initial_memory_ids",
+                arguments
+                    .get("initial_memory_ids")
+                    .and_then(Value::as_array),
+                issues,
+            );
+        }
+        "update_collection" => {
+            check_uuid(
+                "collection_id",
+                arguments.get("collection_id").and_then(Value::as_str),
+                issues,
+            );
+            check_non_empty_text(
+                "name",
+                arguments.get("name").and_then(Value::as_str).map(str::trim),
+                240,
+                issues,
+            );
+            if let Some(desc) = arguments.get("description").and_then(Value::as_str)
+                && desc.len() > 2400
+            {
+                issues.push(format!(
+                    "'description' exceeds 2400 UTF-8 bytes ({} bytes)",
+                    desc.len()
+                ));
+            }
+        }
+        "update_collection_members" => {
+            if let Some(changes) = arguments.get("changes").and_then(Value::as_array) {
+                let mut seen_collections = std::collections::BTreeSet::new();
+                let mut dup_collection = false;
+                for (index, change) in changes.iter().enumerate() {
+                    if let Some(collection_id) = change.get("collection_id").and_then(Value::as_str)
+                    {
+                        check_uuid(
+                            &format!("changes[{index}].collection_id"),
+                            Some(collection_id),
+                            issues,
+                        );
+                        if !seen_collections.insert(collection_id) {
+                            dup_collection = true;
+                        }
+                    }
+                    let adds = change.get("add_memory_ids").and_then(Value::as_array);
+                    let removes = change.get("remove_memory_ids").and_then(Value::as_array);
+                    check_uuid_list(&format!("changes[{index}].add_memory_ids"), adds, issues);
+                    check_uuid_list(
+                        &format!("changes[{index}].remove_memory_ids"),
+                        removes,
+                        issues,
+                    );
+                    if let (Some(adds), Some(removes)) = (adds, removes) {
+                        let add_set: std::collections::BTreeSet<&str> =
+                            adds.iter().filter_map(Value::as_str).collect();
+                        if removes
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|id| add_set.contains(id))
+                        {
+                            issues.push(format!(
+                                "'changes[{index}]' cannot include the same memory ID in both 'add_memory_ids' and 'remove_memory_ids'"
+                            ));
+                        }
+                    }
+                }
+                if dup_collection {
+                    issues
+                        .push("'changes' must not contain duplicate collection_id entries".into());
+                }
+            }
+        }
+        "undo_changes" => {
+            let target = arguments.get("input_id").and_then(Value::as_str);
+            check_uuid("input_id", target, issues);
+            if target == Some(current_input_id) {
+                issues.push(
+                    "'input_id' cannot undo the current input; provide an earlier input_id".into(),
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -1364,5 +2312,372 @@ mod write_attribution_tests {
             resolve_memory_write(&write, None, |_| Ok(raw.clone())),
             Err(DataError::Invalid)
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_argument_diagnostic_tests {
+    use super::*;
+
+    fn diagnose(name: &str, args: Value, input_id: &str) -> Option<String> {
+        diagnose_tool_arguments(&agent_tool_definitions(), name, &args, input_id)
+    }
+
+    #[test]
+    fn diagnoses_search_memories_string_queries_and_semantic_errors() {
+        let input = id();
+        let err = diagnose(
+            "search_memories",
+            json!({
+                "collection_id": null,
+                "limit": 5,
+                "offset": 0,
+                "origin": null,
+                "project": null,
+                "queries": ["project issue"],
+                "since": null,
+                "until": null
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("'queries[0]'"), "{err}");
+        assert!(err.contains("{keywords, text}"), "{err}");
+        assert!(err.contains("got string"), "{err}");
+
+        let err = diagnose(
+            "search_memories",
+            json!({"queries": "project issue", "limit": 20, "offset": 0}),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("'queries' must be an array of objects {keywords, text}"),
+            "{err}"
+        );
+        assert!(err.contains("'limit' must be <= 8, got 20"), "{err}");
+
+        let err = diagnose(
+            "search_memories",
+            json!({
+                "queries": [{"text": "project issue", "keywords": ["  "]}],
+                "limit": 5,
+                "offset": 0,
+                "since": 200,
+                "until": 100,
+                "collection_id": "not-a-uuid"
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("'queries[0].keywords[0]' must not be empty"),
+            "{err}"
+        );
+        assert!(err.contains("'since' must be <= 'until'"), "{err}");
+        assert!(
+            err.contains("'collection_id' must be a valid UUID"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn diagnoses_unknown_tools_and_fields_without_false_positives_on_optional_omissions() {
+        let input = id();
+        let err = diagnose("get_memory", json!({}), &input).unwrap();
+        assert!(err.contains("Unknown tool 'get_memory'"), "{err}");
+        assert!(err.contains("search_memories"), "{err}");
+
+        let long_key = "甲".repeat(30);
+        let err = diagnose(
+            "list_memories",
+            json!({long_key: 1, "offset": 0, "limit": 10}),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(
+            err.contains("allowed fields: collection_id, limit, offset"),
+            "{err}"
+        );
+
+        // Omitting nullable fields or write_memory.initial_collections is valid in serde.
+        assert_eq!(
+            diagnose(
+                "search_memories",
+                json!({"queries": [{"text": "budget", "keywords": ["budget"]}], "limit": 5, "offset": 0}),
+                &input,
+            ),
+            None
+        );
+        assert_eq!(
+            diagnose(
+                "write_memory",
+                json!({
+                    "destination": {"kind": "new"},
+                    "title": "Budget",
+                    "parts": [{"text": "Budget is 100.", "sources": [{"source_id": id(), "quote": "Budget is 100."}]}]
+                }),
+                &input,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn diagnoses_read_memory_write_memory_collections_and_undo_errors() {
+        let input = id();
+        let mem = id();
+        let ver = id();
+
+        let err = diagnose(
+            "read_memory",
+            json!({
+                "memory_id": mem,
+                "view": "current",
+                "version_id": ver,
+                "offset": 2,
+                "start_char": 0,
+                "max_chars": 1000
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("'version_id' must be null unless 'view' is \"version\""),
+            "{err}"
+        );
+        assert!(err.contains("'offset' must be 0"), "{err}");
+
+        let err = diagnose(
+            "write_memory",
+            json!({
+                "destination": {"kind": "existing"},
+                "title": "Title",
+                "parts": [{"text": "Body", "sources": []}]
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("missing required field 'destination.expected_version'"),
+            "{err}"
+        );
+        assert!(
+            err.contains("missing required field 'destination.memory_id'"),
+            "{err}"
+        );
+
+        let err = diagnose(
+            "write_memory",
+            json!({
+                "destination": "new",
+                "title": "Title",
+                "parts": [{"text": "Body", "sources": []}]
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("kind: \"new\""), "{err}");
+        assert!(err.contains("kind: \"existing\""), "{err}");
+
+        let err = diagnose(
+            "write_memory",
+            json!({
+                "destination": {"kind": "existing", "memory_id": mem, "expected_version": ver},
+                "title": "Title",
+                "initial_collections": [{"id": id(), "revision": 1}],
+                "parts": [{"text": "Body", "sources": [{"source_id": id(), "quote": "Body"}]}]
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("'initial_collections' is only allowed"),
+            "{err}"
+        );
+
+        let dup = id();
+        let col = id();
+        let err = diagnose(
+            "update_collection_members",
+            json!({
+                "changes": [{
+                    "collection_id": col,
+                    "expected_revision": 1,
+                    "add_memory_ids": [dup],
+                    "remove_memory_ids": [dup]
+                }]
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("both 'add_memory_ids' and 'remove_memory_ids'"),
+            "{err}"
+        );
+
+        let err = diagnose("undo_changes", json!({"input_id": input}), &input).unwrap();
+        assert!(err.contains("cannot undo the current input"), "{err}");
+    }
+
+    #[test]
+    fn diagnoses_trimmed_collection_names_offsets_merge_and_non_contradictory_read_memory() {
+        let input = id();
+        let mem = id();
+        let ver = id();
+
+        // Padded 240-byte name trims to 240 bytes, so only description error should be reported.
+        let padded_name = format!(" {} ", "a".repeat(240));
+        let err = diagnose(
+            "create_collection",
+            json!({"name": padded_name, "description": "b".repeat(2401), "initial_memory_ids": []}),
+            &input,
+        )
+        .unwrap();
+        assert!(!err.contains("'name' exceeds"), "{err}");
+        assert!(err.contains("'description' exceeds 2400"), "{err}");
+
+        // Non-UUID version_id when view != "version" must not emit contradictory UUID error.
+        let err = diagnose(
+            "read_memory",
+            json!({"memory_id": mem, "view": "current", "version_id": "latest", "offset": 0, "start_char": 0, "max_chars": 1000}),
+            &input,
+        )
+        .unwrap();
+        assert!(
+            err.contains("'version_id' must be null unless 'view' is \"version\""),
+            "{err}"
+        );
+        assert!(!err.contains("valid UUID"), "{err}");
+
+        // Expected revision 0 does not mask empty name semantic diagnostic.
+        let err = diagnose(
+            "update_collection",
+            json!({"collection_id": id(), "expected_revision": 0, "name": "  ", "description": ""}),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("'expected_revision' must be >= 1"), "{err}");
+        assert!(err.contains("'name' must not be empty"), "{err}");
+
+        // Offset upper bounds and manual_saves_offset overflow.
+        let err = diagnose(
+            "search_memories",
+            json!({"queries": [{"text": "a", "keywords": ["a"]}], "limit": 5, "offset": 100_001}),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("'offset' must be <= 100000"), "{err}");
+        let err = diagnose(
+            "list_memories",
+            json!({"collection_id": null, "limit": 5, "offset": 1_000_001}),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("'offset' must be <= 1000000"), "{err}");
+        let err = diagnose(
+            "read_conversation",
+            json!({"conversation_id": id(), "after_seq": 0, "limit": 5, "manual_saves_offset": i64::MAX as u64}),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("'manual_saves_offset'"), "{err}");
+
+        // merge_memories identical target/source + empty reason.
+        let err = diagnose(
+            "merge_memories",
+            json!({
+                "target_memory_id": mem,
+                "target_version": ver,
+                "source_memory_id": mem,
+                "source_version": id(),
+                "title": "Merged",
+                "reason": " ",
+                "parts": [{"text": "Body", "sources": []}]
+            }),
+            &input,
+        )
+        .unwrap();
+        assert!(err.contains("'source_memory_id' must differ"), "{err}");
+        assert!(err.contains("'reason' must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn compact_wire_for_budget_drains_old_reads_before_stripping_recent_evidence() {
+        let make_call = |call_id: &str, name: &str| {
+            model::ToolCall::from_wire(
+                call_id,
+                rig_core::message::ToolFunction::new(name.into(), json!({})),
+            )
+        };
+        let c0 = make_call("c0", "list_memories");
+        let c1 = make_call("c1", "write_memory");
+        let c2a = make_call("c2a", "list_memories");
+        let c2b = make_call("c2b", "search_memories");
+        let c3 = make_call("c3", "read_memory");
+        let c4 = make_call("c4", "read_memory");
+        let mut wire = vec![
+            Message::system("sys"),
+            Message::user("question"),
+            // Text-bearing assistant read exchange must be preserved.
+            Message::Assistant {
+                id: None,
+                content: vec![
+                    model::AssistantContent::Text(rig_core::message::Text {
+                        text: "Checking...".into(),
+                        additional_params: None,
+                    }),
+                    model::AssistantContent::ToolCall(c0.clone()),
+                ],
+            },
+            model::tool_result(&c0, &json!({"directory": []})),
+            // Mutation exchange must be preserved.
+            Message::Assistant {
+                id: None,
+                content: vec![model::AssistantContent::ToolCall(c1.clone())],
+            },
+            model::tool_result(&c1, &json!({"receipt": {"status": "applied"}})),
+            // Ancient pure read exchange with 2 calls should be drained before touching recent read_memory.
+            Message::Assistant {
+                id: None,
+                content: vec![
+                    model::AssistantContent::ToolCall(c2a.clone()),
+                    model::AssistantContent::ToolCall(c2b.clone()),
+                ],
+            },
+            model::tool_result(&c2a, &json!({"directory": []})),
+            model::tool_result(&c2b, &json!({"items": []})),
+            // Recent read_memory evidence before tail exchange must stay intact when draining c2 suffices.
+            Message::Assistant {
+                id: None,
+                content: vec![model::AssistantContent::ToolCall(c3.clone())],
+            },
+            model::tool_result(
+                &c3,
+                &json!({"evidence": {"source": {"kind": "version", "id": id()}, "start": 0, "text": "chunk-1-body"}}),
+            ),
+            // Tail exchange must never be dropped.
+            Message::Assistant {
+                id: None,
+                content: vec![model::AssistantContent::ToolCall(c4.clone())],
+            },
+            model::tool_result(
+                &c4,
+                &json!({"evidence": {"source": {"kind": "version", "id": id()}, "start": 12, "text": "chunk-2-body"}}),
+            ),
+        ];
+        let full_len = json!(&wire).to_string().len();
+        // Set budget just tight enough that draining c2 (3 messages) brings wire under budget.
+        let budget = full_len - 200;
+        compact_wire_for_budget(&mut wire, budget).unwrap();
+        let serialized = json!(&wire).to_string();
+        assert!(serialized.len() <= budget);
+        assert!(serialized.contains("Checking..."));
+        assert!(serialized.contains("write_memory"));
+        assert!(!serialized.contains("c2a"));
+        assert!(!serialized.contains("c2b"));
+        assert!(serialized.contains("chunk-1-body"));
+        assert!(serialized.contains("chunk-2-body"));
     }
 }
