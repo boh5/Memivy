@@ -1,7 +1,7 @@
 //! One bounded Unix-socket client used by the app and MCP.
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},

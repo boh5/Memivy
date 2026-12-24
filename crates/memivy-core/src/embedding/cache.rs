@@ -1,16 +1,11 @@
 //! User-wide Memivy model cache, independent of library and HF environment paths.
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
-// A stable product namespace keeps dev, installed apps and libraries on one cache.
-pub fn model_cache_root() -> Result<PathBuf> {
-    cache_root_at(&dirs::cache_dir().ok_or("model_cache_path")?)
-}
-fn cache_root_at(base: &Path) -> Result<PathBuf> {
-    if !base.is_absolute() {
-        return Err("model_cache_path".into());
-    }
-    Ok(base.join("com.memivy.app/models"))
-}
+#[cfg(test)]
+use crate::model_cache::cache_root_at;
+pub use crate::model_cache::{download_file, model_cache_root, verify};
+use std::fs::File;
+#[cfg(test)]
+use std::io::{Read, Write};
 #[derive(Clone)]
 pub struct HfModelCache {
     pub root: PathBuf,
@@ -94,107 +89,6 @@ impl HfModelCache {
             .and_then(|f| f.sync_all())
             .map_err(io)
     }
-}
-pub fn verify(p: &Path, m: &ModelDescriptor) -> Result<()> {
-    let mut f = File::open(p).map_err(io)?;
-    if f.metadata().map_err(io)?.len() != m.bytes {
-        return Err("model_download_incomplete".into());
-    }
-    let mut sha = Sha256::new();
-    let mut bytes = [0u8; 1024 * 1024];
-    loop {
-        let n = f.read(&mut bytes).map_err(io)?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&bytes[..n]);
-    }
-    if format!("{:x}", sha.finalize()) != m.sha256 {
-        return Err("model_cache_mismatch".into());
-    }
-    Ok(())
-}
-pub async fn download_file(
-    url: &str,
-    p: &Path,
-    m: &ModelDescriptor,
-    keep_going: impl Fn() -> bool,
-) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(p)
-        .map_err(io)?;
-    let mut at = file.metadata().map_err(io)?.len();
-    if at > m.bytes {
-        file.set_len(0).map_err(io)?;
-        at = 0;
-    }
-    if at == m.bytes {
-        if verify(p, m).is_ok() {
-            return Ok(());
-        }
-        file.set_len(0).map_err(io)?;
-        at = 0;
-    }
-    if !keep_going() {
-        return Err("model_download_paused".into());
-    }
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .read_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(io)?;
-    let mut response = client
-        .get(url)
-        .header(reqwest::header::RANGE, format!("bytes={at}-"))
-        .send()
-        .await
-        .map_err(|_| "model_download_network".to_string())?;
-    match response.status().as_u16() {
-        206 => {
-            let expected = format!("bytes {at}-{} /{}", m.bytes - 1, m.bytes).replace(" /", "/");
-            if response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                != Some(expected.as_str())
-            {
-                return Err("model_download_range".into());
-            }
-        }
-        200 => {
-            file.set_len(0).map_err(io)?;
-            at = 0;
-        }
-        416 => return verify(p, m),
-        _ => return Err("model_download_network".into()),
-    }
-    file.seek(SeekFrom::Start(at)).map_err(io)?;
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(|_| "model_download_network".to_string())?
-    {
-        if !keep_going() {
-            file.sync_all().map_err(io)?;
-            return Err("model_download_paused".into());
-        }
-        if at + bytes.len() as u64 > m.bytes {
-            return Err("model_download_size".into());
-        }
-        file.write_all(&bytes).map_err(io)?;
-        at += bytes.len() as u64;
-    }
-    file.sync_all().map_err(io)?;
-    let result = verify(p, m);
-    if result.is_err() && at == m.bytes {
-        file.set_len(0).map_err(io)?;
-    }
-    result
 }
 
 #[cfg(test)]
