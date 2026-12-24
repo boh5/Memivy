@@ -130,6 +130,7 @@ fn merge_reasoning(fields: &mut Map<String, Value>, delta: &Value) -> Result<(),
 pub(super) struct Transport {
     client: reqwest::Client,
     limit: usize,
+    provider: Option<Provider>,
     raw: Arc<Mutex<Vec<u8>>>,
     fault: Arc<Mutex<Option<ProbeError>>>,
     chat_history: Vec<(usize, String, Value)>,
@@ -163,6 +164,7 @@ impl Transport {
         Ok(Self {
             client,
             limit: policy.bytes(),
+            provider: None,
             raw: Arc::default(),
             fault: Arc::default(),
             chat_history: vec![],
@@ -173,6 +175,7 @@ impl Transport {
         provider: Provider,
         messages: &mut [Message],
     ) -> Result<Self, ProbeError> {
+        self.provider = Some(provider);
         let mut call_message_index = 0;
         for message in messages {
             if let Message::Assistant { content, .. } = message {
@@ -272,6 +275,16 @@ impl Transport {
     }
     async fn open(&self, req: Request<Bytes>) -> http::Result<reqwest::Response> {
         let (mut parts, mut body) = req.into_parts();
+        if self.provider == Some(Provider::Anthropic)
+            && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
+            && inject_anthropic_prefix_cache_control(&mut value)
+        {
+            body = Bytes::from(
+                serde_json::to_vec(&value)
+                    .map_err(|_| self.failure(ProbeError::InvalidResponse))?,
+            );
+            parts.headers.remove(reqwest::header::CONTENT_LENGTH);
+        }
         if !self.chat_history.is_empty() {
             let mut value: Value = serde_json::from_slice(&body)
                 .map_err(|_| self.failure(ProbeError::InvalidResponse))?;
@@ -471,5 +484,141 @@ fn check_refusal(value: &serde_json::Value, provider: Provider) -> Result<(), Pr
         Err(ProbeError::InvalidResponse)
     } else {
         Ok(())
+    }
+}
+
+pub(crate) const ANTHROPIC_MAX_CACHE_MARKERS: usize = 4;
+
+fn has_cache_control(value: &Value) -> bool {
+    value.get("cache_control").is_some_and(|v| !v.is_null())
+}
+
+/// Count all Anthropic `cache_control` breakpoints across top-level, tools, system, and messages.
+pub(crate) fn count_anthropic_cache_markers(value: &Value) -> usize {
+    let mut count = usize::from(has_cache_control(value));
+    if let Some(tools) = value.get("tools").and_then(Value::as_array) {
+        count += tools.iter().filter(|tool| has_cache_control(tool)).count();
+    }
+    if let Some(system) = value.get("system").and_then(Value::as_array) {
+        count += system
+            .iter()
+            .filter(|block| has_cache_control(block))
+            .count();
+    }
+    if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if let Some(parts) = message.get("content").and_then(Value::as_array) {
+                count += parts.iter().filter(|part| has_cache_control(part)).count();
+            }
+        }
+    }
+    count
+}
+
+/// Inject `cache_control: {"type": "ephemeral"}` onto Anthropic `system[0]` (static prompt
+/// prefix before semi-static `index.md` in `system[1]`) while strictly enforcing Anthropic's
+/// 4-marker limit across `tools`, `system`, `messages`, and top-level `cache_control`.
+pub(crate) fn inject_anthropic_prefix_cache_control(value: &mut Value) -> bool {
+    let mut current = count_anthropic_cache_markers(value);
+    if current >= ANTHROPIC_MAX_CACHE_MARKERS {
+        return false;
+    }
+    let mut modified = false;
+    // Mark `system[0]` when `system` has >=2 blocks (Block 1 static prompt + Block 2 `index.md`),
+    // because `rig-core`'s `.with_prompt_caching()` marks only `system.last()`.
+    if let Some(system) = value.get_mut("system").and_then(Value::as_array_mut)
+        && system.len() >= 2
+        && let Some(first) = system.first_mut().and_then(Value::as_object_mut)
+        && !first.get("cache_control").is_some_and(|v| !v.is_null())
+    {
+        first.insert(
+            "cache_control".into(),
+            serde_json::json!({"type": "ephemeral"}),
+        );
+        current += 1;
+        modified = true;
+    }
+    // Safety fallback: if a caller constructed a request without `with_prompt_caching()` and
+    // tools are present without any marker, mark the final tool if budget permits.
+    if current < ANTHROPIC_MAX_CACHE_MARKERS
+        && let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut)
+        && !tools.is_empty()
+        && !tools.iter().any(has_cache_control)
+        && let Some(last) = tools.last_mut().and_then(Value::as_object_mut)
+    {
+        last.insert(
+            "cache_control".into(),
+            serde_json::json!({"type": "ephemeral"}),
+        );
+        modified = true;
+    }
+    debug_assert!(count_anthropic_cache_markers(value) <= ANTHROPIC_MAX_CACHE_MARKERS);
+    modified
+}
+
+#[cfg(test)]
+mod cache_control_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn injects_system_prefix_breakpoint_up_to_four_markers_only() {
+        // Typical rig-core `.with_prompt_caching()` payload with 2 system blocks:
+        // tools.last() + system[1] + messages.last() = 3 markers -> adds system[0] = 4.
+        let mut req = json!({
+            "tools": [
+                {"name": "wiki_read_pages"},
+                {"name": "wiki_write_pages", "cache_control": {"type": "ephemeral"}}
+            ],
+            "system": [
+                {"type": "text", "text": "Block 1 static prompt"},
+                {"type": "text", "text": "Block 2 index.md", "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}
+            ]
+        });
+        assert_eq!(count_anthropic_cache_markers(&req), 3);
+        assert!(inject_anthropic_prefix_cache_control(&mut req));
+        assert_eq!(count_anthropic_cache_markers(&req), 4);
+        assert_eq!(
+            req["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // Re-running must be a no-op and never exceed 4.
+        assert!(!inject_anthropic_prefix_cache_control(&mut req));
+        assert_eq!(count_anthropic_cache_markers(&req), 4);
+    }
+
+    #[test]
+    fn never_exceeds_four_markers_when_budget_already_full() {
+        let mut req = json!({
+            "cache_control": {"type": "ephemeral"},
+            "tools": [
+                {"name": "t1", "cache_control": {"type": "ephemeral"}}
+            ],
+            "system": [
+                {"type": "text", "text": "Block 1"},
+                {"type": "text", "text": "Block 2", "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}
+            ]
+        });
+        assert_eq!(count_anthropic_cache_markers(&req), 4);
+        assert!(!inject_anthropic_prefix_cache_control(&mut req));
+        assert!(req["system"][0].get("cache_control").is_none());
+        assert_eq!(count_anthropic_cache_markers(&req), 4);
+    }
+
+    #[test]
+    fn single_system_block_stays_untouched() {
+        let mut req = json!({
+            "tools": [{"name": "t1", "cache_control": {"type": "ephemeral"}}],
+            "system": [{"type": "text", "text": "Single block", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]
+        });
+        assert!(!inject_anthropic_prefix_cache_control(&mut req));
+        assert_eq!(count_anthropic_cache_markers(&req), 3);
     }
 }
