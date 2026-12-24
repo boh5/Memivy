@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS ops (
     summary TEXT NOT NULL,
     raw_ids_json TEXT NOT NULL,
     touched_paths_json TEXT NOT NULL,
+    trash_artifacts_json TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
     undone_by_op_id TEXT
 ) STRICT;
@@ -499,6 +500,21 @@ impl StateDb {
         )
         .optional()
         .map_err(VaultError::from)
+    }
+
+    pub fn read_op_trash_artifacts(&self, op_id: &str) -> Result<Vec<String>> {
+        let db = self.connect()?;
+        let json_opt: Option<String> = db
+            .query_row(
+                "SELECT trash_artifacts_json FROM ops WHERE op_id=?1",
+                [op_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json_opt
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+            .unwrap_or_default())
     }
 
     pub fn ops_for_page(&self, rel_path: &str, limit: usize) -> Result<Vec<OpReceipt>> {

@@ -107,6 +107,9 @@ impl VaultStore {
         if !chosen.is_absolute() {
             return Err(VaultError::InvalidVaultPath);
         }
+        if is_dev {
+            layout::ensure_dev_not_touching_prod(&chosen, &home)?;
+        }
 
         layout::ensure_vault_dirs(&chosen)?;
         let vault_root = fs::canonicalize(&chosen)?;
@@ -996,12 +999,17 @@ impl VaultStore {
 
         // If this commit compiles any `raw_ids` that previously had `raw_only` / `undone` overrides
         // (e.g. user clicked manual `[重新整理]`), clear those override entries atomically!
+        // Resolve via `cache_db` first so Finder-dropped `raw/*.md` files are handled too.
         if !req.raw_ids.is_empty() {
             let mut overrides = layout::load_raw_overrides(&self.vault_root)?;
             let mut changed_overrides = false;
             for rid in &req.raw_ids {
-                if let Ok(raw_rel) = raw_rel_path_from_id(rid)
-                    && overrides.entries.remove(&raw_rel).is_some()
+                let raw_rel = self
+                    .cache_db
+                    .resolve_raw_path_by_id(rid)?
+                    .or_else(|| raw_rel_path_from_id(rid).ok());
+                if let Some(rel) = raw_rel
+                    && overrides.entries.remove(&rel).is_some()
                 {
                     changed_overrides = true;
                 }
@@ -1101,7 +1109,14 @@ impl VaultStore {
     /// or pruned blobs; for Ingest ops, atomically marks raw_ids `undone` in `raw-overrides.json`.
     pub fn undo_op(&self, op_id: &str) -> Result<UndoResult> {
         let _lock = locks::vault_write_lock(&self.vault_local_dir, VAULT_WRITE_LOCK_TIMEOUT)?;
-        let res = history::undo_op(&self.vault_root, &self.state_db, &self.blobs, op_id)?;
+        let cache = &self.cache_db;
+        let res = history::undo_op(
+            &self.vault_root,
+            &self.state_db,
+            &self.blobs,
+            op_id,
+            |rid| cache.resolve_raw_path_by_id(rid).ok().flatten(),
+        )?;
         if let Some(ref receipt) = res.receipt {
             for rel in &receipt.touched_paths {
                 if rel.starts_with("wiki/") {
@@ -1112,6 +1127,7 @@ impl VaultStore {
             }
             self.cache_db.sync_raw_overrides_now(&self.vault_root)?;
             self.regenerate_index_unlocked()?;
+            self.cache_db.emit_ui_change("trash", "*", false)?;
         }
         Ok(res)
     }
@@ -1574,15 +1590,21 @@ impl VaultStore {
             Some(sc) => {
                 let mut rel =
                     normalize_rel_path(&sc.original_rel_path).map_err(|_| VaultError::Invalid)?;
-                if sc.kind == RecordKind::Wiki
-                    && layout::safe_vault_join(&self.vault_root, &rel)?.exists()
-                {
-                    let keys = self.cache_db.all_wiki_norm_keys()?;
-                    rel = layout::allocate_wiki_rel_path(
-                        &self.vault_root,
-                        &keys,
-                        &format!("{}-restored", sc.title),
-                    );
+                let target_exists = layout::safe_vault_join(&self.vault_root, &rel)?.exists();
+                if target_exists {
+                    match sc.kind {
+                        RecordKind::Wiki => {
+                            let keys = self.cache_db.all_wiki_norm_keys()?;
+                            rel = layout::allocate_wiki_rel_path(
+                                &self.vault_root,
+                                &keys,
+                                &format!("{}-restored", sc.title),
+                            );
+                        }
+                        RecordKind::Raw => {
+                            return Err(VaultError::DestinationExists);
+                        }
+                    }
                 }
                 (sc.kind, rel, sc.id)
             }
@@ -1640,8 +1662,15 @@ impl VaultStore {
         let _ = fs::remove_file(&trash_abs);
         let _ = fs::remove_file(&sidecar_abs);
 
+        let active_paths = self.cache_db.all_active_rel_paths()?;
         let surviving = self.cache_db.all_active_content_hashes()?;
-        history::purge_erased_paths_blobs(&self.state_db, &self.blobs, &erased_paths, &surviving)?;
+        history::purge_erased_paths_blobs(
+            &self.state_db,
+            &self.blobs,
+            &erased_paths,
+            &active_paths,
+            &surviving,
+        )?;
         self.cache_db.emit_ui_change("trash", trash_name, false)?;
         Ok(())
     }
@@ -1676,8 +1705,15 @@ impl VaultStore {
                 count += 1;
             }
         }
+        let active_paths = self.cache_db.all_active_rel_paths()?;
         let surviving = self.cache_db.all_active_content_hashes()?;
-        history::purge_erased_paths_blobs(&self.state_db, &self.blobs, &erased_paths, &surviving)?;
+        history::purge_erased_paths_blobs(
+            &self.state_db,
+            &self.blobs,
+            &erased_paths,
+            &active_paths,
+            &surviving,
+        )?;
         self.cache_db.emit_ui_change("trash", "*", false)?;
         Ok(count)
     }
@@ -1879,7 +1915,8 @@ impl VaultStore {
     pub fn restore_backup_zip(&self, zip_path: &Path) -> Result<VaultRestoreResult> {
         let _mcp_gate = locks::mcp_root_lock(&self.app_dir, true)?;
         let _lock = locks::vault_write_lock(&self.vault_local_dir, VAULT_WRITE_LOCK_TIMEOUT)?;
-        let res = backup::restore_vault_zip(&self.app_dir, &self.vault_root, zip_path)?;
+        let res =
+            backup::restore_vault_zip(&self.app_dir, &self.vault_root, &self.vault_id, zip_path)?;
         self.cache_db
             .force_rebuild(&self.vault_root, Some(&self.state_db), Some(&self.blobs))?;
         self.regenerate_index_unlocked()?;
@@ -1898,6 +1935,13 @@ impl VaultStore {
     }
 
     fn regenerate_index_unlocked(&self) -> Result<bool> {
+        // Avoid overwriting/shrinking a synced `index.md` if cold iCloud dataless placeholders
+        // haven't had their frontmatter hydrated locally yet.
+        if self.vault_root.join(layout::INDEX_REL).is_file()
+            && self.cache_db.has_dataless_wiki_placeholders()?
+        {
+            return Ok(false);
+        }
         let entries = self.cache_db.index_page_entries()?;
         let meta = self.read_vault_meta()?;
         let currently_two_level = index_gen::is_currently_two_level(&self.vault_root);

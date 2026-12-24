@@ -142,7 +142,11 @@ pub fn inspect_vault_zip(zip_path: &Path) -> Result<VaultBackupInfo> {
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|_| VaultError::Integrity)?;
-        if entry.is_symlink() {
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
             return Err(VaultError::ZipSlip);
         }
         if entry.is_dir() {
@@ -184,12 +188,15 @@ pub fn inspect_vault_zip(zip_path: &Path) -> Result<VaultBackupInfo> {
 /// Safely restore a validated `.zip` Vault snapshot into `vault_root` under an already-held
 /// exclusive `write.lock`.
 /// 1. Validates archive completely (no zip-slip, no symlinks, size bounds).
-/// 2. Extracts into a private staging directory.
-/// 3. Backs up current Vault to `<app_dir>/recovery/before-restore-<ts>.zip`.
-/// 4. Swaps `raw/`, `wiki/`, `index.md`, `.memivy/` atomically (rolling back if swap fails).
+/// 2. Extracts into a private staging directory (re-validating TOCTOU symlinks & entry count).
+/// 3. Preserves `active_vault_id` inside restored `.memivy/vault-meta.json` (adopting the
+///    backup's `collections`) so local `state.db`, `cache.db`, and `history/` never orphan!
+/// 4. Backs up current Vault to `<app_dir>/recovery/before-restore-<ts>.zip`.
+/// 5. Swaps `raw/`, `wiki/`, `index.md`, `.memivy/` atomically (rolling back if swap fails).
 pub fn restore_vault_zip(
     app_dir: &Path,
     vault_root: &Path,
+    active_vault_id: &str,
     zip_path: &Path,
 ) -> Result<VaultRestoreResult> {
     let info = inspect_vault_zip(zip_path)?;
@@ -207,14 +214,24 @@ pub fn restore_vault_zip(
     ensure_private_dir(&staging_parent)?;
     let staging = tempfile::tempdir_in(&staging_parent)?;
 
-    // Extract archive safely into staging directory with byte-level cap enforcement.
+    // Extract archive safely into staging directory with TOCTOU symlink & byte-cap guards.
     {
         let file = File::open(zip_path)?;
         let mut archive = ZipArchive::new(file).map_err(|_| VaultError::Integrity)?;
+        if archive.len() > MAX_ZIP_FILES {
+            return Err(VaultError::ZipSlip);
+        }
         let mut extracted_bytes = 0u64;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|_| VaultError::Integrity)?;
-            if entry.is_symlink() || entry.is_dir() {
+            if entry.is_symlink()
+                || entry
+                    .unix_mode()
+                    .is_some_and(|m| (m & 0o170000) == 0o120000)
+            {
+                return Err(VaultError::ZipSlip);
+            }
+            if entry.is_dir() {
                 continue;
             }
             let norm = validate_zip_entry_name(entry.name())?;
@@ -233,10 +250,23 @@ pub fn restore_vault_zip(
         }
     }
 
-    // Ensure staging has all required base dirs.
+    // Ensure staging has all required base dirs and preserve the active `vault_id`.
     for sub in ["raw", "wiki", ".memivy"] {
         fs::create_dir_all(staging.path().join(sub))?;
     }
+    let staged_meta_path = staging.path().join(VAULT_META_REL);
+    let mut restored_meta = fs::read(&staged_meta_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<VaultMeta>(&b).ok())
+        .unwrap_or(VaultMeta {
+            schema: 1,
+            vault_id: active_vault_id.to_owned(),
+            collections: Vec::new(),
+        });
+    restored_meta.schema = 1;
+    restored_meta.vault_id = active_vault_id.to_owned();
+    let meta_bytes = super::layout::serialize_vault_meta(&restored_meta)?;
+    crate::fs_util::write_atomic(&staged_meta_path, &meta_bytes, None)?;
 
     // Swap contents in `vault_root` cleanly (preserving existing `.trash/`).
     let rollback = tempfile::tempdir_in(&staging_parent)?;

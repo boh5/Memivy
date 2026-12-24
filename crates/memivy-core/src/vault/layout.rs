@@ -530,6 +530,94 @@ pub fn validate_and_classify_vault_dir(
     }
 }
 
+/// Enforce Dev-vs-Prod isolation whenever `is_dev == true`: Memivy Dev may never open
+/// production `~/Library/Application Support/com.memivy.app`, default `~/Memivy`, or the
+/// production vault recorded in production `vault.json`.
+pub fn ensure_dev_not_touching_prod(candidate: &Path, home: &Path) -> Result<()> {
+    let resolved = resolve_absolute_path(candidate)?;
+    let home_resolved = resolve_absolute_path(home)?;
+    let prod_app_dir = home_resolved.join("Library/Application Support/com.memivy.app");
+    if paths_overlap_case_insensitive(&resolved, &prod_app_dir) {
+        return Err(VaultError::InvalidVaultPath);
+    }
+    let default_prod = home_resolved.join("Memivy");
+    if paths_overlap_case_insensitive(&resolved, &default_prod) {
+        return Err(VaultError::InvalidVaultPath);
+    }
+    if let Ok(Some(prod_cfg)) = VaultConfig::read(&prod_app_dir)
+        && let Ok(prod_vault) = resolve_absolute_path(&prod_cfg.vault_path)
+        && paths_overlap_case_insensitive(&resolved, &prod_vault)
+    {
+        return Err(VaultError::InvalidVaultPath);
+    }
+    Ok(())
+}
+
+/// Returns `true` if `dir` does not exist, is completely empty (ignoring Finder noise), or is
+/// a freshly-initialized empty Memivy Vault (0 user files in `wiki/`, `raw/`, `.trash/`).
+pub fn is_empty_or_fresh_empty_vault(dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(true);
+    }
+    if !dir.is_dir() || dir.is_symlink() {
+        return Ok(false);
+    }
+    let mut only_vault_skeleton = true;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Ok(false);
+        };
+        if is_ignored_fs_entry(name) {
+            continue;
+        }
+        match name {
+            "raw" | "wiki" | ".trash" => {
+                if dir_has_any_user_files(&entry.path(), name == "wiki")? {
+                    return Ok(false);
+                }
+            }
+            ".memivy" | INDEX_REL => {}
+            _ => {
+                only_vault_skeleton = false;
+                break;
+            }
+        }
+    }
+    Ok(only_vault_skeleton)
+}
+
+fn dir_has_any_user_files(dir: &Path, skip_sub_index: bool) -> Result<bool> {
+    if !dir.is_dir() || dir.is_symlink() {
+        return Ok(false);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Ok(true);
+            };
+            if is_ignored_fs_entry(name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                if skip_sub_index && name == "_index" && cur == dir {
+                    continue;
+                }
+                stack.push(path);
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Detect whether `vault_root` resides inside iCloud Drive, another cloud sync folder,
 /// or a macOS TCC-protected location (`Desktop`, `Documents`, `Downloads`, `iCloud Drive`).
 pub fn detect_folder_environment(vault_root: &Path, home: &Path) -> (&'static str, bool) {

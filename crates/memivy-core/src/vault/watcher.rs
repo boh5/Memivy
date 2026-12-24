@@ -9,6 +9,7 @@ use super::VaultStore;
 use std::{
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -22,26 +23,30 @@ const MAX_BURST_WAIT: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 enum WatchSignal {
     Dirty,
-    Stop,
 }
 
-/// Active background watcher handle. Dropping stops the FSEvents stream and joins cleanly.
+/// Active background watcher handle. Dropping stops the FSEvents stream, signals the
+/// `AtomicBool` stop flag, drops the last channel sender so `rx` disconnects immediately
+/// (preventing deadlock even if a burst filled the bounded channel), and joins cleanly.
 pub struct VaultWatcher {
     #[cfg(target_os = "macos")]
     platform: Option<macos_fsevents::StreamHandle>,
-    tx: SyncSender<WatchSignal>,
+    stop: Arc<AtomicBool>,
+    tx: Option<SyncSender<WatchSignal>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl VaultWatcher {
     /// Start watching `store.vault_root()` in the background.
-    /// `on_change` is invoked whenever external or cross-process disk changes update `cache.db`.
+    /// `on_change` is invoked whenever external or cross-process disk changes update `cache.db`
+    /// or `.memivy/` metadata.
     pub fn start(
         store: VaultStore,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> super::types::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<WatchSignal>(64);
         let on_change = Arc::new(on_change);
+        let stop = Arc::new(AtomicBool::new(false));
 
         #[cfg(target_os = "macos")]
         let platform = Some(macos_fsevents::start_stream(
@@ -50,36 +55,43 @@ impl VaultWatcher {
         )?);
 
         let worker_store = store.clone();
-        let worker_tx = tx.clone();
+        let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("memivy-vault-watcher".into())
             .spawn(move || {
-                run_debouncer(worker_store, rx, on_change);
-                let _ = worker_tx;
+                run_debouncer(worker_store, rx, worker_stop, on_change);
             })
             .map_err(|_| super::types::VaultError::Io)?;
 
         Ok(Self {
             #[cfg(target_os = "macos")]
             platform,
-            tx,
+            stop,
+            tx: Some(tx),
             worker: Some(worker),
         })
     }
 
     /// Trigger an explicit rescan (e.g. on macOS `NSWorkspaceDidWakeNotification`).
     pub fn trigger_rescan(&self) {
-        let _ = self.tx.try_send(WatchSignal::Dirty);
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(WatchSignal::Dirty);
+        }
     }
 }
 
 impl Drop for VaultWatcher {
     fn drop(&mut self) {
+        // 1. Stop FSEventStream first so its cloned sender is released.
         #[cfg(target_os = "macos")]
         {
             self.platform.take();
         }
-        let _ = self.tx.try_send(WatchSignal::Stop);
+        // 2. Set stop flag and drop the final sender so `rx` wakes & disconnects immediately,
+        //    even if the bounded channel had 64 queued Dirty signals.
+        self.stop.store(true, Ordering::SeqCst);
+        self.tx.take();
+        // 3. Join debouncer thread cleanly.
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -89,13 +101,14 @@ impl Drop for VaultWatcher {
 fn run_debouncer(
     store: VaultStore,
     rx: mpsc::Receiver<WatchSignal>,
+    stop: Arc<AtomicBool>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut cache_dirty_first: Option<Instant> = None;
     let mut cache_dirty_last: Option<Instant> = None;
     let mut index_dirty_last: Option<Instant> = None;
 
-    loop {
+    while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         let cache_wait = cache_dirty_last.map(|last| {
             let debounce_due = last + CACHE_DEBOUNCE;
@@ -124,15 +137,15 @@ fn run_debouncer(
             },
         };
 
-        match msg {
-            Some(WatchSignal::Stop) => break,
-            Some(WatchSignal::Dirty) => {
-                let t = Instant::now();
-                cache_dirty_first.get_or_insert(t);
-                cache_dirty_last = Some(t);
-                continue;
-            }
-            None => {}
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if let Some(WatchSignal::Dirty) = msg {
+            let t = Instant::now();
+            cache_dirty_first.get_or_insert(t);
+            cache_dirty_last = Some(t);
+            continue;
         }
 
         let now = Instant::now();
@@ -146,7 +159,11 @@ fn run_debouncer(
                     if summary.wiki_metadata_changed {
                         index_dirty_last = Some(Instant::now());
                     }
-                    if summary.changed_wiki > 0 || summary.changed_raw > 0 || summary.removed > 0 {
+                    if summary.changed_wiki > 0
+                        || summary.changed_raw > 0
+                        || summary.removed > 0
+                        || summary.changed_meta
+                    {
                         on_change();
                     }
                 }

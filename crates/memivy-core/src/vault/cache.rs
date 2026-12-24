@@ -282,6 +282,7 @@ impl CacheDb {
             removed: 0,
             dataless_skipped: 0,
             wiki_metadata_changed: false,
+            changed_meta: false,
         };
 
         // Read existing cached stat & hash maps for fast comparison.
@@ -337,19 +338,31 @@ impl CacheDb {
         let disk_wikis = walk_vault_files(vault_root, "wiki", true)?;
 
         let overrides = layout::load_raw_overrides(vault_root).unwrap_or_default();
+        let vault_meta_sha = fs::read(vault_root.join(layout::VAULT_META_REL))
+            .ok()
+            .map(|b| sha256_hex(&b));
+        let raw_overrides_sha = fs::read(vault_root.join(layout::RAW_OVERRIDES_REL))
+            .ok()
+            .map(|b| sha256_hex(&b));
 
         let mut raw_upserts = Vec::new();
         let mut raw_stat_updates = Vec::new();
         let mut raw_dataless_marks = Vec::new();
+        let mut raw_dataless_placeholders: Vec<(String, i64, i64)> = Vec::new();
         let mut seen_raws = HashSet::new();
 
-        for (rel_path, abs_path, meta) in disk_raws {
+        for item in disk_raws {
+            let (rel_path, abs_path, meta, icloud_stub) =
+                (item.rel_path, item.abs_path, item.meta, item.icloud_stub);
             summary.scanned_raw += 1;
             seen_raws.insert(rel_path.clone());
-            if is_dataless(&meta) {
+            if icloud_stub || is_dataless(&meta) {
                 summary.dataless_skipped += 1;
                 if cached_raw.contains_key(&rel_path) {
                     raw_dataless_marks.push(rel_path);
+                } else {
+                    let (mtime_ns, size_bytes) = stat_signature(&meta);
+                    raw_dataless_placeholders.push((rel_path, mtime_ns, size_bytes));
                 }
                 continue;
             }
@@ -396,16 +409,22 @@ impl CacheDb {
         let mut wiki_upserts = Vec::new();
         let mut wiki_stat_updates = Vec::new();
         let mut wiki_dataless_marks = Vec::new();
+        let mut wiki_dataless_placeholders: Vec<(String, i64, i64)> = Vec::new();
         let mut seen_wikis = HashSet::new();
         let mut external_snapshots = Vec::new();
 
-        for (rel_path, abs_path, meta) in disk_wikis {
+        for item in disk_wikis {
+            let (rel_path, abs_path, meta, icloud_stub) =
+                (item.rel_path, item.abs_path, item.meta, item.icloud_stub);
             summary.scanned_wiki += 1;
             seen_wikis.insert(rel_path.clone());
-            if is_dataless(&meta) {
+            if icloud_stub || is_dataless(&meta) {
                 summary.dataless_skipped += 1;
                 if cached_wiki.contains_key(&rel_path) {
                     wiki_dataless_marks.push(rel_path);
+                } else {
+                    let (mtime_ns, size_bytes) = stat_signature(&meta);
+                    wiki_dataless_placeholders.push((rel_path, mtime_ns, size_bytes));
                 }
                 continue;
             }
@@ -538,6 +557,48 @@ impl CacheDb {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // Detect external changes to `.memivy/vault-meta.json` and `.memivy/raw-overrides.json`.
+        let prev_vm_sha: Option<String> = tx
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key='vault_meta_sha256'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref cur_vm) = vault_meta_sha
+            && prev_vm_sha.as_deref() != Some(cur_vm.as_str())
+        {
+            tx.execute(
+                "INSERT INTO cache_meta(key,value) VALUES('vault_meta_sha256',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [cur_vm],
+            )?;
+            if prev_vm_sha.is_some() {
+                summary.changed_meta = true;
+                summary.wiki_metadata_changed = true;
+                insert_ui_change(&tx, "collection", "*", record_external_snapshots)?;
+            }
+        }
+        let prev_ov_sha: Option<String> = tx
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key='raw_overrides_sha256'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let cur_ov_marker = raw_overrides_sha.as_deref().unwrap_or("");
+        if prev_ov_sha.as_deref() != Some(cur_ov_marker) {
+            tx.execute(
+                "INSERT INTO cache_meta(key,value) VALUES('raw_overrides_sha256',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [cur_ov_marker],
+            )?;
+            if prev_ov_sha.is_some() {
+                summary.changed_meta = true;
+                insert_ui_change(&tx, "inbox", "*", record_external_snapshots)?;
+            }
+        }
+
         // Sync raw_overrides from `.memivy/raw-overrides.json`.
         tx.execute("DELETE FROM raw_overrides", [])?;
         for (raw_rel, entry) in &overrides.entries {
@@ -566,6 +627,9 @@ impl CacheDb {
                 [&rel],
             )?;
         }
+        for (rel, mtime_ns, size_bytes) in raw_dataless_placeholders {
+            insert_dataless_raw_placeholder_tx(&tx, &rel, mtime_ns, size_bytes)?;
+        }
         for rel in &removed_raws {
             tx.execute("DELETE FROM raw_fts WHERE rel_path=?1", [rel])?;
             tx.execute("DELETE FROM raw_files WHERE rel_path=?1", [rel])?;
@@ -587,6 +651,9 @@ impl CacheDb {
                 "UPDATE wiki_pages SET evicted_in_icloud=1 WHERE rel_path=?1",
                 [&rel],
             )?;
+        }
+        for (rel, mtime_ns, size_bytes) in wiki_dataless_placeholders {
+            insert_dataless_wiki_placeholder_tx(&tx, &rel, mtime_ns, size_bytes)?;
         }
         for rel in &removed_wikis {
             tx.execute("DELETE FROM wiki_fts WHERE rel_path=?1", [rel])?;
@@ -760,8 +827,8 @@ impl CacheDb {
         let db = self.connect()?;
         let mut out = HashSet::new();
         for sql in [
-            "SELECT content_sha256 FROM wiki_pages",
-            "SELECT content_sha256 FROM raw_files",
+            "SELECT content_sha256 FROM wiki_pages WHERE content_sha256 != ''",
+            "SELECT content_sha256 FROM raw_files WHERE content_sha256 != ''",
         ] {
             let mut stmt = db.prepare(sql)?;
             for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -769,6 +836,34 @@ impl CacheDb {
             }
         }
         Ok(out)
+    }
+
+    /// Collect all currently active `rel_path`s (wiki + raw) so Trash purge never prunes active history.
+    pub fn all_active_rel_paths(&self) -> Result<HashSet<String>> {
+        let db = self.connect()?;
+        let mut out = HashSet::new();
+        for sql in [
+            "SELECT rel_path FROM wiki_pages",
+            "SELECT rel_path FROM raw_files",
+        ] {
+            let mut stmt = db.prepare(sql)?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                out.insert(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` if `wiki_pages` contains any cold dataless placeholder whose frontmatter
+    /// has never been hydrated locally (prevents overwriting/shrinking synced `index.md`).
+    pub fn has_dataless_wiki_placeholders(&self) -> Result<bool> {
+        let db = self.connect()?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE evicted_in_icloud=1 AND content_sha256='')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
     }
 
     /// Lookup existing raw capture by `request_id` for idempotency.
@@ -2099,13 +2194,61 @@ fn build_excerpt(body: &str, fallback: &str, terms: &[String], max_chars: usize)
         .filter_map(|t| lower.find(t.as_str()))
         .min()
         .unwrap_or(0);
-    // Find a safe char boundary slightly before match_byte.
-    let mut start = match_byte.saturating_sub(80);
+    // Find a safe char boundary slightly before match_byte (clamped to `source.len()` because
+    // Unicode lowercasing can expand UTF-8 byte lengths, e.g. 'İ' -> "i\u{0307}").
+    let mut start = match_byte.saturating_sub(80).min(source.len());
     while start > 0 && !source.is_char_boundary(start) {
         start -= 1;
     }
     let slice = &source[start..];
     truncate_chars(slice, max_chars)
+}
+
+/// Insert a cold dataless placeholder for an evicted iCloud `wiki/` file without reading its bytes.
+fn insert_dataless_wiki_placeholder_tx(
+    db: &Connection,
+    rel_path: &str,
+    mtime_ns: i64,
+    size_bytes: i64,
+) -> Result<()> {
+    let norm_key = norm_path_key(rel_path);
+    let page_id = format!("ext:{}", &sha256_hex(norm_key.as_bytes())[..12]);
+    let title = frontmatter::fallback_title_from_body_or_path(rel_path, "");
+    let folder_col = folder_collection_from_wiki_path(rel_path);
+    let cols: Vec<String> = folder_col.iter().cloned().collect();
+    let cols_json = serde_json::to_string(&cols).unwrap_or_else(|_| "[]".into());
+    let ts_ms = mtime_ns / 1_000_000;
+    db.execute(
+        "INSERT OR IGNORE INTO wiki_pages(rel_path, norm_path_key, page_id, title, summary, body, collections_json, pinned, has_imported, frontmatter_error, duplicate_id_conflict, evicted_in_icloud, content_sha256, mtime_ns, size_bytes, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, '', '', ?5, 0, 0, 0, 0, 1, '', ?6, ?7, ?8, ?8)",
+        params![rel_path, norm_key, page_id, title, cols_json, mtime_ns, size_bytes, ts_ms],
+    )?;
+    if let Some(fc) = folder_col {
+        db.execute(
+            "INSERT OR IGNORE INTO wiki_collections(rel_path, collection_id, source) VALUES(?1, ?2, 'folder')",
+            params![rel_path, fc],
+        )?;
+    }
+    Ok(())
+}
+
+/// Insert a cold dataless placeholder for an evicted iCloud `raw/` file without reading its bytes.
+fn insert_dataless_raw_placeholder_tx(
+    db: &Connection,
+    rel_path: &str,
+    mtime_ns: i64,
+    size_bytes: i64,
+) -> Result<()> {
+    let norm_key = norm_path_key(rel_path);
+    let raw_id = layout::raw_id_from_rel_path(rel_path)
+        .unwrap_or_else(|| format!("raw-{}", &sha256_hex(norm_key.as_bytes())[..12]));
+    let ts_ms = mtime_ns / 1_000_000;
+    db.execute(
+        "INSERT OR IGNORE INTO raw_files(rel_path, norm_path_key, raw_id, request_id, origin, source_app, authorship, project, session_uri, file_name, title, context, body, content_sha256, body_sha256, evicted_in_icloud, mtime_ns, size_bytes, created_at)
+         VALUES(?1, ?2, ?3, NULL, 'user', 'iCloud', 'user', NULL, NULL, NULL, NULL, NULL, '', '', '', 1, ?4, ?5, ?6)",
+        params![rel_path, norm_key, raw_id, mtime_ns, size_bytes, ts_ms],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2129,11 +2272,18 @@ fn folder_collection_from_wiki_path(rel_path: &str) -> Option<String> {
     Some(normalize_nfc(dir))
 }
 
+struct WalkedFile {
+    rel_path: String,
+    abs_path: PathBuf,
+    meta: fs::Metadata,
+    icloud_stub: bool,
+}
+
 fn walk_vault_files(
     vault_root: &Path,
     subdir: &str,
     skip_sub_index: bool,
-) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
+) -> Result<Vec<WalkedFile>> {
     let root = vault_root.join(subdir);
     if !root.is_dir() || root.is_symlink() {
         return Ok(Vec::new());
@@ -2150,14 +2300,30 @@ fn walk_vault_files(
             let Some(name_raw) = name_os.to_str() else {
                 continue;
             };
-            if name_raw.starts_with('.') || is_ignored_fs_entry(name_raw) {
-                continue;
-            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
             if meta.file_type().is_symlink() {
+                continue;
+            }
+            // Detect legacy `.<name>.icloud` stub files without reading them!
+            if crate::fs_util::is_icloud_stub_name(name_raw) && meta.is_file() {
+                let logical_raw = &name_raw[1..name_raw.len() - ".icloud".len()];
+                let logical_nfc = normalize_nfc(logical_raw);
+                let lower = logical_nfc.to_ascii_lowercase();
+                if lower.ends_with(".md") || (subdir == "raw" && lower.ends_with(".txt")) {
+                    let rel = format!("{rel_prefix}/{logical_nfc}");
+                    out.push(WalkedFile {
+                        rel_path: rel,
+                        abs_path: dir.join(&logical_nfc),
+                        meta,
+                        icloud_stub: true,
+                    });
+                }
+                continue;
+            }
+            if name_raw.starts_with('.') || is_ignored_fs_entry(name_raw) {
                 continue;
             }
             let name_nfc = normalize_nfc(name_raw);
@@ -2170,12 +2336,17 @@ fn walk_vault_files(
             } else if meta.is_file() {
                 let lower = name_nfc.to_ascii_lowercase();
                 if lower.ends_with(".md") || (subdir == "raw" && lower.ends_with(".txt")) {
-                    out.push((rel, path, meta));
+                    out.push(WalkedFile {
+                        rel_path: rel,
+                        abs_path: path,
+                        meta,
+                        icloud_stub: false,
+                    });
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(out)
 }
 

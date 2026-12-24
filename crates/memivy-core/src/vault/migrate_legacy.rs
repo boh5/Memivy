@@ -167,12 +167,25 @@ pub fn migrate_legacy_db(
     }
     let src = open_legacy_readonly(&legacy_db_path)?;
 
+    // Validate target BEFORE doing migration work: accept missing dir, empty dir, OR a
+    // freshly-initialized empty Memivy Vault (0 wiki, 0 raw, 0 trash — created on first launch!).
+    if !layout::is_empty_or_fresh_empty_vault(target_vault_root)? {
+        return Err(VaultError::DestinationExists);
+    }
+    // Reuse existing `vault_id` if a freshly-initialized empty Vault already exists at target
+    // (so a running app stays bound cleanly to the same local `vaults/<vault_id>/` namespace).
+    let existing_fresh_vault_id = fs::read(target_vault_root.join(VAULT_META_REL))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<VaultMeta>(&b).ok())
+        .map(|m| m.vault_id)
+        .filter(|id| !id.trim().is_empty());
+
     let staging_parent = app_dir.join("staging");
     ensure_private_dir(&staging_parent)?;
     let staging_vault = tempfile::tempdir_in(&staging_parent)?;
     layout::ensure_vault_dirs(staging_vault.path())?;
 
-    let vault_id = Uuid::new_v4().to_string();
+    let vault_id = existing_fresh_vault_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
     // 1. Migrate active collections -> `.memivy/vault-meta.json`.
     let mut legacy_col_id_to_slug: HashMap<String, String> = HashMap::new();
@@ -472,7 +485,10 @@ pub fn migrate_legacy_db(
                     (doc, fm)
                 };
 
-            let (cur_doc, _cur_fm) = build_doc(&cur_ver_id, cur_title, cur_body, mem_updated);
+            // Use `current.created_at` identically for disk file and `ver.id == cur_ver_id`
+            // history blob so 1-click Undo on the latest migrated version matches disk SHA-256!
+            let (cur_doc, _cur_fm) =
+                build_doc(&cur_ver_id, cur_title, cur_body, current.created_at);
 
             if state == "trashed" {
                 let slug = layout::slugify_title(cur_title);
@@ -607,25 +623,15 @@ pub fn migrate_legacy_db(
 
     // 6. Build disposable `cache.db` and deterministic `index.md` on staged Vault before publishing.
     let (cache_db, _) = CacheDb::open_or_recreate(&vault_local_dir, &vault_id)?;
-    cache_db.sync_from_disk(staging_vault.path(), Some(&state_db), Some(&blobs), false)?;
+    cache_db.force_rebuild(staging_vault.path(), Some(&state_db), Some(&blobs))?;
     let entries = cache_db.index_page_entries()?;
     let generated = index_gen::generate_index(&entries, &vault_meta.collections, false);
     index_gen::write_index_if_changed(staging_vault.path(), &generated)?;
 
     // 7. Publish staged Vault to `target_vault_root`.
+    // Target was validated as empty or a freshly-initialized empty Vault above.
     if target_vault_root.exists() {
-        // Ensure target is empty or replace cleanly.
-        let mut is_empty = true;
-        for entry in fs::read_dir(target_vault_root)? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str()
-                && !crate::fs_util::is_ignored_fs_entry(name)
-            {
-                is_empty = false;
-                break;
-            }
-        }
-        if !is_empty {
+        if !layout::is_empty_or_fresh_empty_vault(target_vault_root)? {
             return Err(VaultError::DestinationExists);
         }
         fs::remove_dir_all(target_vault_root)?;
@@ -787,10 +793,15 @@ fn migrate_conversations_and_drafts(
             } else {
                 status.as_str()
             };
+            // Rewrite legacy inline citation links (`memivy://source/version/<id>` and
+            // `memivy://source/capture/<id>`) to stable Vault URIs (`memivy://wiki/<page_id>`
+            // and `memivy://raw/<raw_id>`).
+            let rewritten_text =
+                rewrite_legacy_message_citations(&text, ver_to_wiki, cap_to_raw_id);
             tx.execute(
                 "INSERT OR IGNORE INTO messages(id, turn_id, conversation_id, role, text, status, error_code, created_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, turn_id, conv_id, role, text, safe_status, err_code, created_at],
+                params![id, turn_id, conv_id, role, rewritten_text, safe_status, err_code, created_at],
             )?;
         }
     }
@@ -841,6 +852,56 @@ fn migrate_conversations_and_drafts(
 
     tx.commit()?;
     Ok(conv_count)
+}
+
+fn rewrite_legacy_message_citations(
+    text: &str,
+    ver_to_wiki: &HashMap<String, (String, String, String)>,
+    cap_to_raw_id: &HashMap<String, String>,
+) -> String {
+    const VER_PREFIX: &str = "memivy://source/version/";
+    const CAP_PREFIX: &str = "memivy://source/capture/";
+    if !text.contains("memivy://source/") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("memivy://source/") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(after_prefix) = tail.strip_prefix(VER_PREFIX) {
+            let id_len = after_prefix
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(after_prefix.len());
+            let old_id = &after_prefix[..id_len];
+            if let Some((page_id, _, _)) = ver_to_wiki.get(old_id) {
+                out.push_str("memivy://wiki/");
+                out.push_str(page_id);
+            } else {
+                out.push_str(VER_PREFIX);
+                out.push_str(old_id);
+            }
+            rest = &after_prefix[id_len..];
+        } else if let Some(after_prefix) = tail.strip_prefix(CAP_PREFIX) {
+            let id_len = after_prefix
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(after_prefix.len());
+            let old_id = &after_prefix[..id_len];
+            if let Some(raw_id) = cap_to_raw_id.get(old_id) {
+                out.push_str("memivy://raw/");
+                out.push_str(raw_id);
+            } else {
+                out.push_str(CAP_PREFIX);
+                out.push_str(old_id);
+            }
+            rest = &after_prefix[id_len..];
+        } else {
+            out.push_str("memivy://source/");
+            rest = &tail["memivy://source/".len()..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn map_legacy_origin(

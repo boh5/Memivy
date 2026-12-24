@@ -224,3 +224,119 @@ fn lossless_v0114_schema3_sqlite_migration_preserves_all_data_and_cleans_only_em
     assert_eq!(convs[0].collection_id.as_deref(), Some("architecture"));
     assert!(store.state_db().read_draft("input").unwrap().is_some());
 }
+
+#[test]
+fn first_launch_migration_accepts_fresh_empty_vault_rewrites_chat_citations_and_undoes_latest_version()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app");
+    let target_vault = dir.path().join("Memivy");
+
+    // 1. Seed a legacy v0.1.14 DB with a multi-version memory where `updated_at != version.created_at`
+    //    and a conversation message containing inline `memivy://source/version/` and `capture/` links.
+    let legacy = MemoryStore::open_application(&app_dir).unwrap();
+    let cap = legacy
+        .capture(&CaptureRequest {
+            request_id: Uuid::new_v4().to_string(),
+            text: "Original user statement about Rust vault.".into(),
+            origin: Origin::User {
+                app: "Memivy".into(),
+                project: Some("memivy".into()),
+                uri: None,
+            },
+        })
+        .unwrap();
+    let edit = legacy
+        .edit_memory(&EditRequest {
+            request_id: Uuid::new_v4().to_string(),
+            memory_id: cap.memory_id.clone(),
+            expected_version: cap.version_id.clone(),
+            title: "Vault Design".into(),
+            body: "Updated body for v2.".into(),
+        })
+        .unwrap();
+    let cur_ver = edit.after_version.clone().unwrap();
+
+    // Skew `memories.updated_at` vs `memory_versions.created_at` (as happens on pin/touch/clock skew)
+    // and insert an assistant message referencing legacy `memivy://source/version/` & `capture/` URIs.
+    let conv_id = Uuid::new_v4().to_string();
+    legacy
+        .create_scoped_conversation(&conv_id, "Citation test", None)
+        .unwrap();
+    drop(legacy);
+
+    {
+        let conn = rusqlite::Connection::open(app_dir.join("memivy.db")).unwrap();
+        conn.execute(
+            "UPDATE memories SET updated_at = updated_at + 60000 WHERE id = ?1",
+            [&cap.memory_id],
+        )
+        .unwrap();
+        let turn_id = Uuid::new_v4().to_string();
+        let msg_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO turns(id, conversation_id, fingerprint) VALUES(?1, ?2, X'01')",
+            rusqlite::params![turn_id, conv_id],
+        )
+        .unwrap();
+        let text = format!(
+            "See [Vault](memivy://source/version/{}) and [Raw](memivy://source/capture/{}).",
+            cur_ver, cap.capture_id
+        );
+        conn.execute(
+            "INSERT INTO messages(id, turn_id, conversation_id, role, text, status, created_at)
+             VALUES(?1, ?2, ?3, 'assistant', ?4, 'complete', 1000)",
+            rusqlite::params![msg_id, turn_id, conv_id, text],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_citations(message_id, kind, source_id, cited) VALUES(?1, 'version', ?2, 1)",
+            rusqlite::params![msg_id, cur_ver],
+        )
+        .unwrap();
+    }
+
+    // 2. Simulate real first-launch sequence: `VaultStore::open()` initializes an empty Vault FIRST!
+    let fresh_store = VaultStore::open(&app_dir, Some(&target_vault), true).unwrap();
+    let fresh_vault_id = fresh_store.vault_id().to_owned();
+    drop(fresh_store);
+
+    // 3. Migration MUST succeed into the freshly-initialized empty Vault and reuse `fresh_vault_id`!
+    let res = migrate_legacy_db(&app_dir, &target_vault, false, None).unwrap();
+    assert_eq!(res.migrated_wiki, 1);
+    assert_eq!(res.migrated_raw, 1);
+
+    let store = VaultStore::open(&app_dir, Some(&target_vault), true).unwrap();
+    assert_eq!(store.vault_id(), fresh_vault_id);
+
+    // Verify inline chat citations were rewritten to `memivy://wiki/<page_id>` & `memivy://raw/<raw_id>`.
+    let msgs = store.state_db().conversation_messages(&conv_id).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(!msgs[0].text.contains("memivy://source/"));
+    assert!(msgs[0].text.contains("memivy://wiki/pg_"));
+    assert!(msgs[0].text.contains("memivy://raw/"));
+
+    // Verify 1-click Undo on the latest migrated version succeeds cleanly (no false ExternalEdit!).
+    let wiki = store.list_wiki(&WikiListQuery::default()).unwrap();
+    let page_rel = &wiki.items[0].record_key.rel_path;
+    let history = store.page_history(page_rel, 10).unwrap();
+    assert_eq!(history.len(), 2);
+    let undo = store.undo_op(&history[0].op_id).unwrap();
+    assert!(undo.conflicts.is_empty());
+    assert!(undo.receipt.is_some());
+    assert!(
+        store
+            .read_wiki(page_rel)
+            .unwrap()
+            .body
+            .contains("Original user statement")
+    );
+
+    // 4. Attempting to migrate into a NON-EMPTY Vault with existing notes MUST fail with DestinationExists!
+    let dummy_db = app_dir.join("memivy.db");
+    fs::copy(&res.backup_path, &dummy_db).unwrap();
+    assert_eq!(
+        migrate_legacy_db(&app_dir, &target_vault, false, None).unwrap_err(),
+        memivy_core::vault::VaultError::DestinationExists
+    );
+}
