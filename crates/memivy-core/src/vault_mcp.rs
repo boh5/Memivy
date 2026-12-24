@@ -11,10 +11,11 @@
 //! - Maps macOS TCC `EACCES`/`EPERM` on the vault to `VaultError::PermissionDenied`
 //!   (`"vault_permission_denied"`).
 use crate::{
+    fs_util::ensure_private_dir,
     vault::{
         Authorship, CaptureRawRequest, FtsSearchRequest, RawCompileStatus, RawListQuery, RawOrigin,
-        RecordKind, Result, SearchScopeKind, VaultConfigTracker, VaultError, VaultMcpSession,
-        VaultStore, default_vault_root, index_gen, locks,
+        RecordKind, Result, SearchScopeKind, VaultConfig, VaultConfigTracker, VaultError,
+        VaultMcpSession, VaultStore, default_vault_root, index_gen, locks,
     },
     wiki_agent::{raw_citation_url, resolve_raw_ref, resolve_wiki_ref, tools, wiki_citation_url},
 };
@@ -214,7 +215,37 @@ pub struct VaultMcpService {
 
 struct McpServiceState {
     tracker: VaultConfigTracker,
-    store: VaultStore,
+    store: Option<VaultStore>,
+}
+
+/// Determine whether `app_dir` represents an isolated/non-production app directory.
+/// Only the canonical macOS production directory `~/Library/Application Support/com.memivy.app`
+/// defaults to `~/Memivy` (even when `src-tauri/src/mcp.rs` explicitly sets `MEMIVY_DATA_DIR` to
+/// that path). Any other custom `MEMIVY_DATA_DIR` or explicit test `app_dir` stays isolated under
+/// `<app_dir>/vault`.
+pub fn is_qa_isolated_app_dir(app_dir: &Path, home: &Path) -> bool {
+    let prod_app_dir = home.join("Library/Application Support/com.memivy.app");
+    let norm_app = crate::vault::layout::resolve_absolute_path(app_dir)
+        .unwrap_or_else(|_| app_dir.to_path_buf())
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let norm_prod = crate::vault::layout::resolve_absolute_path(&prod_app_dir)
+        .unwrap_or(prod_app_dir)
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    norm_app != norm_prod
+}
+
+/// Resolve the fallback Vault root for an MCP server bound to `app_dir` when `vault.json` is absent.
+pub fn resolve_default_vault_for_mcp(app_dir: &Path, home: &Path) -> PathBuf {
+    let is_dev = app_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("com.memivy.app.dev"));
+    let qa_isolated = is_qa_isolated_app_dir(app_dir, home);
+    default_vault_root(app_dir, home, is_dev, qa_isolated)
 }
 
 impl VaultMcpService {
@@ -228,31 +259,37 @@ impl VaultMcpService {
     }
 
     /// Open a `VaultMcpService` using `MEMIVY_DATA_DIR` / default macOS location.
+    /// Does NOT open or mutate the Vault before `mcp.json` / handshake; the Vault opens lazily
+    /// inside `prepare_call()` after `mcp_root_lock` + `mcp_enabled` checks.
     pub fn open_environment() -> Result<(Self, VaultMcpSession)> {
         let app_dir = Self::environment_app_dir()?;
         Self::open_for_dir(app_dir)
     }
 
     /// Open a `VaultMcpService` for an explicit `<app_dir>` (used by tests & custom harnesses).
+    /// Lazily defers opening `VaultStore` until tool invocation so `initialize`/`tools/list`
+    /// never create files when `mcp.json` is disabled or fail on TCC-denied vaults.
     pub fn open_for_dir(app_dir: impl AsRef<Path>) -> Result<(Self, VaultMcpSession)> {
         let app_dir_ref = app_dir.as_ref();
-        let (store, session) = VaultStore::open_for_mcp(app_dir_ref)?;
-        let app_dir = store.app_dir().to_path_buf();
+        ensure_private_dir(app_dir_ref)?;
+        let app_dir = fs::canonicalize(app_dir_ref)?;
+        let session = locks::open_mcp_session(&app_dir)?;
         let is_dev = app_dir
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n == "com.memivy.app.dev");
+            .is_some_and(|n| n.eq_ignore_ascii_case("com.memivy.app.dev"));
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let qa_isolated = std::env::var_os("MEMIVY_DATA_DIR").is_some();
+        let qa_isolated = is_qa_isolated_app_dir(&app_dir, &home);
         let default_vault = default_vault_root(&app_dir, &home, is_dev, qa_isolated);
-        let mut tracker = VaultConfigTracker::default();
-        let _ = tracker.check_changed(&app_dir, &default_vault);
         Ok((
             Self {
                 app_dir,
                 is_dev,
                 default_vault,
-                state: Arc::new(Mutex::new(McpServiceState { tracker, store })),
+                state: Arc::new(Mutex::new(McpServiceState {
+                    tracker: VaultConfigTracker::default(),
+                    store: None,
+                })),
             },
             session,
         ))
@@ -262,8 +299,8 @@ impl VaultMcpService {
         &self.app_dir
     }
 
-    /// Enforce MCP kill-switch, 4-lock gate, live `vault.json` reload, TCC permission check,
-    /// and (for read calls) bounded 150ms `sync_for_mcp_read()`.
+    /// Enforce MCP kill-switch, 4-lock gate, lazy/live `vault.json` open & reload,
+    /// TCC permission check, and (for read calls) bounded 150ms `sync_for_mcp_read()`.
     fn prepare_call(&self, is_write: bool) -> Result<(VaultStore, bool, (File, File))> {
         let gate = locks::mcp_root_lock(&self.app_dir, false)?;
         if !locks::mcp_enabled(&self.app_dir) {
@@ -274,14 +311,26 @@ impl VaultMcpService {
             // Clone tracker so a failed reopen (e.g. macOS TCC PermissionDenied on a newly
             // switched folder) NEVER advances the tracker and silently falls back to the old vault!
             let mut next_tracker = guard.tracker.clone();
-            if let Some(new_path) =
-                next_tracker.check_changed(&self.app_dir, &self.default_vault)?
-            {
-                let reopened = VaultStore::open(&self.app_dir, Some(&new_path), self.is_dev)?;
-                guard.store = reopened;
+            let changed = next_tracker.check_changed(&self.app_dir, &self.default_vault)?;
+            if guard.store.is_none() || changed.is_some() {
+                let target_path = match changed {
+                    Some(path) => path,
+                    None => VaultConfig::read(&self.app_dir)?
+                        .map(|c| c.vault_path)
+                        .unwrap_or_else(|| self.default_vault.clone()),
+                };
+                match fs::metadata(&target_path) {
+                    Ok(_) => {
+                        fs::read_dir(&target_path).map_err(VaultError::from)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(VaultError::from(e)),
+                }
+                let reopened = VaultStore::open(&self.app_dir, Some(&target_path), self.is_dev)?;
+                guard.store = Some(reopened);
                 guard.tracker = next_tracker;
             }
-            guard.store.clone()
+            guard.store.clone().ok_or(VaultError::Unavailable)?
         };
         // Probe vault directory readability immediately so macOS TCC denials surface clearly
         // as `vault_permission_denied` instead of returning silent stale SQLite cache rows.
