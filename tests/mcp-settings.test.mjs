@@ -15,19 +15,29 @@ test('MCP settings only report an acknowledged switch; failed changes preserve s
   assert.equal(f.find(view,n=>n.type==='input').props.checked,true);
 });
 
-test('local diagnostic does not claim an Agent connection and switch changes invalidate it', async t => {
+test('local diagnostic checks all 4 memory tools, does not claim an Agent connection, and switch changes invalidate it', async t => {
   const f=workspaceFixture(t,{native:true});
   f.overrides.mcp_settings=async()=>({enabled:false,executable_available:true,configuration:'{}'});
-  f.overrides.mcp_diagnose=async()=>({server_version:'0.1.0',protocol_version:'2025-11-25',tools:['memory_capture','memory_search'],enabled:false,scope:'local_stdio_only'});
+  f.overrides.mcp_diagnose=async()=>({server_version:'0.2.0',protocol_version:'2025-11-25',tools:['memory_capture','wiki_index','wiki_read','wiki_search'],enabled:false,scope:'local_stdio_only'});
   f.overrides.mcp_set_enabled=async()=>{};
   const view=f.mount(f.load('src/workspace/McpSettings.tsx').default);await f.settle();
   f.find(view,n=>n.type==='button'&&f.text(n)==="Check local MCP").props.onClick();await f.settle();
-  assert(f.text(view.tree).includes("check that both memory tools are available in the other AI app and ask it to run a read-only search"));
-  assert(f.text(view.tree).includes("Saving and searching memories are unavailable"));
+  assert(f.text(view.tree).includes("check that all 4 memory tools are available in the other AI app"));
+  assert(f.text(view.tree).includes("Reading and saving memories are unavailable"));
+  assert(!f.text(view.tree).includes("Expected all 4 memory tools"));
   const diagnostic=f.find(view,n=>n.props.role==='status'&&f.text(n).includes("Local MCP check passed"));
   const diagnosticText=f.text(diagnostic);
   f.find(view,n=>n.type==='input').props.onChange({target:{checked:true}});await f.settle();
   assert(!f.nodes(view.tree).some(n=>n.props.role==='status'&&f.text(n)===diagnosticText));
+});
+
+test('local diagnostic flags an unexpected tool set if older tools are reported', async t => {
+  const f=workspaceFixture(t,{native:true});
+  f.overrides.mcp_settings=async()=>({enabled:true,executable_available:true,configuration:'{}'});
+  f.overrides.mcp_diagnose=async()=>({server_version:'0.1.0',protocol_version:'2025-11-25',tools:['memory_capture','memory_search'],enabled:true,scope:'local_stdio_only'});
+  const view=f.mount(f.load('src/workspace/McpSettings.tsx').default);await f.settle();
+  f.find(view,n=>n.type==='button'&&f.text(n)==="Check local MCP").props.onClick();await f.settle();
+  assert(f.text(view.tree).includes("Expected all 4 memory tools to be available"));
 });
 
 test('the settings modal cannot close while the MCP section has an unfinished request', async t => {

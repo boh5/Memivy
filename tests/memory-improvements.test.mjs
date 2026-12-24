@@ -36,7 +36,7 @@ test('backup selection stages only, cancel discards it, restore requires the exp
   f.find(view,n=>n.type==='button'&&f.text(n)==="Cancel").props.onClick();await f.settle();
   assert.equal(f.calls.filter(c=>c.name==='backup_discard').length,1);
   f.find(view,n=>n.type==='button'&&f.text(n)==="Choose backup").props.onClick();await f.settle();
-  const confirm=f.find(view,n=>n.type==='button'&&f.text(n)==="Confirm restore and restart");confirm.props.onClick();confirm.props.onClick();
+  const confirm=f.find(view,n=>n.type==='button'&&f.text(n)==="Confirm restore");confirm.props.onClick();confirm.props.onClick();
   f.unmount(view);await f.settle();assert.deepEqual(restore,['staged']);
   assert.equal(f.calls.filter(c=>c.name==='backup_discard').length,1,'unmount must not discard an approved restore');
 });

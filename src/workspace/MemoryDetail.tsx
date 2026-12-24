@@ -3,8 +3,6 @@ import { useNotice } from "../i18n/react";
 import { useTranslation } from "react-i18next";
 import { unavailable } from "./api";
 import { expireQueries, useResourceVersion } from "./resources";
-import "./cleanup.css";
-import MemoryCleanup from "./MemoryCleanup";
 import RecordNavigation from "./RecordNavigation";
 import MarkdownEditor from "./MarkdownEditor";
 import Markdown from "./Markdown";
@@ -20,11 +18,14 @@ import {
   call,
   date,
   errorText,
+  fullDate,
   keyOf,
+  native,
   uid,
   type Detail,
   type ContextExportSelection,
   type Source,
+  type SourceEvidence,
   type Key,
   type Receipt,
   type Version,
@@ -32,40 +33,62 @@ import {
 import { Empty, ErrorNotice, Highlight, Modal, MoreMenu } from "./components";
 import { useDraft } from "./useDraft";
 
+function headToken(detail: Detail): string {
+  return detail.content_sha256 || detail.current.id;
+}
+
 function Editor({
   detail,
+  missingOnDisk = false,
   onSaved,
   onClose,
   onRefreshHead,
 }: {
   detail: Detail;
+  missingOnDisk?: boolean;
   onSaved: (r: Receipt) => void;
   onClose: () => void;
   onRefreshHead: () => Promise<void>;
 }) {
   const { t } = useTranslation("workspace");
+  const currentHead = headToken(detail);
   const draft = useDraft(keyOf(detail.key), {
     title: detail.title,
     body: detail.body,
-    expected_version: detail.current.id,
+    expected_version: currentHead,
   });
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useNotice(),
-    [discard, setDiscard] = useState(false),
-    [latest, setLatest] = useState<Detail | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useNotice();
+  const [discard, setDiscard] = useState(false);
+  const [latest, setLatest] = useState<Detail | null>(null);
   const lock = useRef(false);
-  const conflict =
-    draft.ready &&
-    draft.value.expected_version !== detail.current.id;
-  async function save() {
-    if (lock.current || !draft.ready || conflict || draft.conflicted || !draft.value.body.trim() || !draft.value.title.trim()) return;
+  const conflict = !missingOnDisk && draft.ready && draft.value.expected_version !== currentHead;
+  const externalConflict = conflict && !!detail.external_modified;
+
+  async function save(overrideExpected?: string) {
+    if (
+      lock.current ||
+      !draft.ready ||
+      (!overrideExpected && conflict) ||
+      draft.conflicted ||
+      !draft.value.body.trim() ||
+      !draft.value.title.trim()
+    ) {
+      return;
+    }
     lock.current = true;
     setBusy(true);
     setError("");
     try {
+      if (overrideExpected) {
+        draft.update({ expected_version: overrideExpected });
+      }
       const value = await draft.flush();
-      const r = await call<Receipt>("library_edit", { draft: value });
+      const r = await call<Receipt>("library_edit", {
+        draft: overrideExpected ? { ...value, expected_version: overrideExpected } : value,
+      });
       await draft.clear(value.request_id);
+      setLatest(null);
       onSaved(r);
     } catch (e) {
       setError(errorText(e));
@@ -75,13 +98,14 @@ function Editor({
       setBusy(false);
     }
   }
+
   async function continueWithDraft() {
-    if (lock.current || !latest || latest.current.id !== detail.current.id || draft.conflicted) return;
+    if (lock.current || !latest || headToken(latest) !== currentHead || draft.conflicted) return;
     lock.current = true;
     setBusy(true);
     setError("");
     try {
-      draft.update({ expected_version: latest.current.id });
+      draft.update({ expected_version: headToken(latest) });
       await draft.flush();
       setLatest(null);
     } catch (e) {
@@ -91,22 +115,44 @@ function Editor({
       setBusy(false);
     }
   }
+
+  async function adoptDiskVersion() {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await draft.clear();
+      setLatest(null);
+      onClose();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="memory-editor">
       <div className="section-heading">
         <h2>{t("detail.editCurrent")}</h2>
-        <span>
-          {!draft.ready
-            ? t("detail.loadingDraft")
-            : t("detail.draftSavedLocally")}
-        </span>
+        <span>{!draft.ready ? t("detail.loadingDraft") : t("detail.draftSavedLocally")}</span>
       </div>
       <ErrorNotice text={draft.error || error} />
       <DraftConflict draft={draft} />
       {conflict && (
-        <div className="workspace-warning">
-          {t("detail.editConflict")}
-          <button disabled={busy} onClick={() => { setError(""); setLatest(detail); }}>{t("detail.viewLatest")}</button>
+        <div className="workspace-warning" role="alert">
+          {t(externalConflict ? "detail.externalConflict" : "detail.editConflict")}
+          <button
+            disabled={busy}
+            onClick={() => {
+              setError("");
+              setLatest(detail);
+            }}
+          >
+            {t(externalConflict ? "detail.externalCompare" : "detail.viewLatest")}
+          </button>
         </div>
       )}
       <label>
@@ -116,15 +162,29 @@ function Editor({
           value={draft.value.title}
           disabled={!draft.ready || busy}
           onChange={(e) => draft.update({ title: e.target.value })}
-          onKeyDown={e => {
-            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-              e.preventDefault(); void save();
+          onKeyDown={(e) => {
+            if (
+              (e.metaKey || e.ctrlKey) &&
+              e.key.toLowerCase() === "s" &&
+              !e.nativeEvent.isComposing &&
+              e.keyCode !== 229
+            ) {
+              e.preventDefault();
+              void save();
             }
           }}
         />
       </label>
-      {draft.ready && <MarkdownEditor label={t("detail.bodyLabel")} value={draft.value.body} disabled={busy} autoFocus
-        onChange={body => draft.update({ body })} onSave={() => void save()} />}
+      {draft.ready && (
+        <MarkdownEditor
+          label={t("detail.bodyLabel")}
+          value={draft.value.body}
+          disabled={busy}
+          autoFocus
+          onChange={(body) => draft.update({ body })}
+          onSave={() => void save()}
+        />
+      )}
       <div className="action-row">
         <button
           className="send-button"
@@ -140,16 +200,16 @@ function Editor({
           }
           onClick={() => void save()}
         >
-          {busy ? t("detail.saving") : t("detail.saveVersion")}
+          {busy
+            ? t("detail.saving")
+            : missingOnDisk
+              ? t("detail.saveAgainAsFile")
+              : t("detail.saveVersion")}
         </button>
         <button className="outline-button" disabled={busy} onClick={onClose}>
           {t("detail.continueLater")}
         </button>
-        <button
-          className="quiet"
-          disabled={busy}
-          onClick={() => setDiscard(true)}
-        >
+        <button className="quiet" disabled={busy} onClick={() => setDiscard(true)}>
           {t("detail.discard")}
         </button>
       </div>
@@ -157,10 +217,7 @@ function Editor({
         <Modal title={t("detail.discardTitle")} onClose={() => setDiscard(false)}>
           <p>{t("detail.discardBody")}</p>
           <div className="action-row">
-            <button
-              className="outline-button"
-              onClick={() => setDiscard(false)}
-            >
+            <button className="outline-button" onClick={() => setDiscard(false)}>
               {t("detail.continueEditing")}
             </button>
             <button
@@ -178,18 +235,77 @@ function Editor({
         </Modal>
       )}
       {latest && (
-        <Modal title={t("detail.latestTitle")} onClose={() => { if (!busy) setLatest(null); }} className="edit-conflict-dialog">
+        <Modal
+          title={t(externalConflict ? "detail.externalDiskTitle" : "detail.latestTitle")}
+          onClose={() => {
+            if (!busy) setLatest(null);
+          }}
+          className="edit-conflict-dialog"
+        >
           <p>{t("detail.rebaseHelp")}</p>
           <div className="change-comparison">
-            <section><h3>{t("detail.latestTitle")}</h3><strong>{latest.title}</strong><Markdown text={latest.body} /></section>
-            <section><h3>{t("detail.yourDraft")}</h3><strong>{draft.value.title}</strong><Markdown text={draft.value.body} /></section>
+            <section>
+              <h3>{t(externalConflict ? "detail.externalDiskTitle" : "detail.latestTitle")}</h3>
+              <strong>{latest.title}</strong>
+              <Markdown text={latest.body} />
+            </section>
+            <section>
+              <h3>{t("detail.yourDraft")}</h3>
+              <strong>{draft.value.title}</strong>
+              <Markdown text={draft.value.body} />
+            </section>
           </div>
           <ErrorNotice text={draft.error || error} />
           <div className="action-row">
-            <button className="outline-button" data-modal-autofocus disabled={busy} onClick={() => setLatest(null)}>{t("detail.cancel")}</button>
-            {latest.current.id !== detail.current.id
-              ? <button className="send-button" disabled={busy} onClick={() => setLatest(detail)}>{t("detail.viewLatest")}</button>
-              : <button className="send-button" disabled={busy || draft.conflicted} onClick={() => void continueWithDraft()}>{busy ? t("detail.saving") : t("detail.rebaseDraft")}</button>}
+            <button
+              className="outline-button"
+              data-modal-autofocus
+              disabled={busy}
+              onClick={() => setLatest(null)}
+            >
+              {t("detail.cancel")}
+            </button>
+            {headToken(latest) !== currentHead ? (
+              <button
+                className="send-button"
+                disabled={busy}
+                onClick={() => setLatest(detail)}
+              >
+                {t("detail.viewLatest")}
+              </button>
+            ) : externalConflict ? (
+              <>
+                <button
+                  className="outline-button"
+                  disabled={busy}
+                  onClick={() => void adoptDiskVersion()}
+                >
+                  {t("detail.useDiskVersion")}
+                </button>
+                <button
+                  className="outline-button"
+                  disabled={busy || draft.conflicted}
+                  onClick={() => void continueWithDraft()}
+                >
+                  {t("detail.backToManualMerge")}
+                </button>
+                <button
+                  className="send-button"
+                  disabled={busy || draft.conflicted}
+                  onClick={() => void save(headToken(latest))}
+                >
+                  {busy ? t("detail.saving") : t("detail.keepMyVersion")}
+                </button>
+              </>
+            ) : (
+              <button
+                className="send-button"
+                disabled={busy || draft.conflicted}
+                onClick={() => void continueWithDraft()}
+              >
+                {busy ? t("detail.saving") : t("detail.rebaseDraft")}
+              </button>
+            )}
           </div>
         </Modal>
       )}
@@ -222,71 +338,92 @@ export default function MemoryDetail({
 }) {
   const { t } = useTranslation("workspace");
   const [headRefresh, setHeadRefresh] = useState(0);
-  const revision = useResourceVersion([{domain:"memory",entity:`${record.kind}:${record.id}`}]) + requestedRevision + headRefresh;
-  const [cleaning, setCleaning] = useState(false);
-  const [cleanupToolbar, setCleanupToolbar] = useState<HTMLDivElement | null>(null);
-  const [detail, setDetail] = useState<Detail | null>(null),
-    [error, setError] = useNotice(),
-    [loading, setLoading] = useState(true),
-    [, setExportNotice, exportMessage] = useNotice();
-  const [editing, setEditing] = useState(false),
-    [version, setVersion] = useState<Version | null>(null);
+  const revision =
+    useResourceVersion([
+      { domain: "memory", entity: `${record.kind}:${record.id}` },
+      { domain: "vault" },
+    ]) +
+    requestedRevision +
+    headRefresh;
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [error, setError] = useNotice();
+  const [loading, setLoading] = useState(true);
+  const [missingOnDisk, setMissingOnDisk] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [version, setVersion] = useState<Version | null>(null);
   const [archive, setArchive] = useState<{ id: string; text: string } | null>(null);
+  const [linkedRaw, setLinkedRaw] = useState<SourceEvidence | null>(null);
   const [confirmation, setConfirmation] = useState<
-      "trash" | "purge" | "restore_version" | "restore_archive" | null
-    >(null),
-    [busy, setBusy] = useState(false),
-    [receipt, setReceipt] = useState<Receipt | null>(
-      initialReceipt?.action === "undo" ? null : initialReceipt,
-    ),
-    [, setNotice, noticeMessage] = useNotice(
-      initialReceipt?.action === "undo"
-        ? message("workspace", "detail.undoNotice")
-        : initialReceipt
-          ? message("workspace", "detail.savedNewVersion")
-          : "",
-    );
-  useEffect(() => { if (noticeMessage) notify(noticeMessage); }, [noticeMessage, receipt?.request_id]);
-  useEffect(() => { if (exportMessage) notify(exportMessage); }, [exportMessage]);
+    "trash" | "purge" | "restore_version" | "restore_archive" | null
+  >(null);
+  const [busy, setBusy] = useState(false);
+  const [receipt, setReceipt] = useState<Receipt | null>(
+    initialReceipt?.action === "undo" ? null : initialReceipt,
+  );
+  const [, setNotice, noticeMessage] = useNotice(
+    initialReceipt?.action === "undo"
+      ? message("workspace", "detail.undoNotice")
+      : initialReceipt
+        ? message("workspace", "detail.savedNewVersion")
+        : "",
+  );
+  useEffect(() => {
+    if (noticeMessage) notify(noticeMessage);
+  }, [noticeMessage, receipt?.request_id]);
+
   const loadedRecord = useRef<string | null>(null);
   const [pendingDetail, setPendingDetail] = useState<Detail | null>(null);
-  const currentDetail = useRef(detail); currentDetail.current = detail;
+  const currentDetail = useRef(detail);
+  currentDetail.current = detail;
   const hasUnsavedReview = useRef(false);
-  hasUnsavedReview.current = cleaning || editing;
-  const actionId = useRef(uid()),
-    undoId = useRef(uid()),
-    actionLock = useRef(false);
+  hasUnsavedReview.current = editing;
+  const actionId = useRef(uid());
+  const undoId = useRef(uid());
+  const actionLock = useRef(false);
+
   useEffect(() => {
     let alive = true;
     setLoading(loadedRecord.current !== keyOf(record));
     setError("");
     void call<Detail>("library_detail", { key: record, archives: false })
       .then((d) => {
-        if (alive) {
-          const previous = currentDetail.current;
-          const backgroundHead = loadedRecord.current === keyOf(record) && previous?.state === "active" && d.state === "active" &&
-            previous.current.id !== d.current.id && !hasUnsavedReview.current && !actionLock.current;
-          loadedRecord.current = keyOf(record);
-          if (backgroundHead) setPendingDetail(d);
-          else { setDetail(d); setPendingDetail(null); }
+        if (!alive) return;
+        setMissingOnDisk(false);
+        const previous = currentDetail.current;
+        const backgroundHead =
+          loadedRecord.current === keyOf(record) &&
+          previous?.state === "active" &&
+          d.state === "active" &&
+          headToken(previous) !== headToken(d) &&
+          !hasUnsavedReview.current &&
+          !actionLock.current;
+        loadedRecord.current = keyOf(record);
+        if (backgroundHead) setPendingDetail(d);
+        else {
+          setDetail(d);
+          setPendingDetail(null);
         }
       })
       .catch((e) => {
-        if (alive) {
-          // A failed background refresh must not unmount an editor or its review.
-          // The core still validates the head/draft before any write.
-          setDetail(current => loadedRecord.current === keyOf(record) && (!unavailable(e) || hasUnsavedReview.current) ? current : null);
+        if (!alive) return;
+        if (unavailable(e) && hasUnsavedReview.current) {
+          setMissingOnDisk(true);
+        } else {
+          setDetail((current) =>
+            loadedRecord.current === keyOf(record) && !unavailable(e) ? current : null,
+          );
           if (unavailable(e)) setPendingDetail(null);
-          setError(errorText(e));
         }
+        setError(errorText(e));
       })
       .finally(() => {
-        if (alive) { setLoading(false); }
+        if (alive) setLoading(false);
       });
     return () => {
       alive = false;
     };
   }, [record.id, record.kind, revision]);
+
   async function action(
     kind: "trash" | "purge" | "restore" | "restore_version" | "restore_archive" | "undo",
   ) {
@@ -296,28 +433,33 @@ export default function MemoryDetail({
     setError("");
     try {
       const payload =
-        kind === "restore_archive" ? {
-          action: "restore_archive", request_id: actionId.current, memory_id: record.id,
-          expected: detail.current.id, capture_id: archive?.id,
-        } : kind === "restore_version"
+        kind === "restore_archive"
           ? {
-              action: "restore_version",
+              action: "restore_archive",
               request_id: actionId.current,
               memory_id: record.id,
-              expected: detail.current.id,
-              version_id: version?.id,
+              expected: headToken(detail),
+              capture_id: archive?.id,
             }
-          : kind === "undo"
+          : kind === "restore_version"
             ? {
-                action: "undo",
-                request_id: undoId.current,
-                original_request: receipt?.request_id,
+                action: "restore_version",
+                request_id: actionId.current,
+                memory_id: record.id,
+                expected: headToken(detail),
+                version_id: version?.id,
               }
-            : {
-                action: kind,
-                key: record,
-                ...(kind === "trash" ? { expected: detail.current.id } : {}),
-              };
+            : kind === "undo"
+              ? {
+                  action: "undo",
+                  request_id: undoId.current,
+                  original_request: receipt?.request_id,
+                }
+              : {
+                  action: kind,
+                  key: record,
+                  ...(kind === "trash" ? { expected: headToken(detail) } : {}),
+                };
       const result = await call<Receipt | { revision: number } | null>("library_action", {
         action: payload,
       });
@@ -326,15 +468,34 @@ export default function MemoryDetail({
       setConfirmation(null);
       if (kind === "trash" || kind === "purge" || kind === "restore") {
         if (kind === "trash" && result && "revision" in result) {
-          const version = detail.current.id, { revision } = result;
-          notify(message("workspace", "detail.trashedNotice"), message("workspace", "collection.undo"), () => {
-            notify(message("workspace", "detail.restoringNotice"));
-            void call("library_action", { action: { action: "undo_trash", key: record, version, revision } })
-              .then(() => notify(message("workspace", "detail.restoredNotice")))
-              .catch(e => notify(message("workspace", "detail.undoTrashFailed", { error: errorText(e) })));
-          }, 8000);
+          const ver = headToken(detail);
+          const { revision: rev } = result;
+          notify(
+            message("workspace", "detail.trashedNotice"),
+            message("workspace", "collection.undo"),
+            () => {
+              notify(message("workspace", "detail.restoringNotice"));
+              void call("library_action", {
+                action: { action: "undo_trash", key: record, version: ver, revision: rev },
+              })
+                .then(() => notify(message("workspace", "detail.restoredNotice")))
+                .catch((e) =>
+                  notify(message("workspace", "detail.undoTrashFailed", { error: errorText(e) })),
+                );
+            },
+            8000,
+          );
         } else {
-          notify(message("workspace", kind === "restore" ? "detail.restoredNotice" : kind === "purge" ? "detail.purgedNotice" : "detail.trashedNotice"));
+          notify(
+            message(
+              "workspace",
+              kind === "restore"
+                ? "detail.restoredNotice"
+                : kind === "purge"
+                  ? "detail.purgedNotice"
+                  : "detail.trashedNotice",
+            ),
+          );
         }
         onChanged();
         onBack();
@@ -342,7 +503,9 @@ export default function MemoryDetail({
         const r = result && "request_id" in result ? result : null;
         setReceipt(kind === "undo" ? null : r);
         setNotice(
-          kind === "undo" ? message("workspace", "detail.undoNotice") : message("workspace", "detail.restoredVersion"),
+          kind === "undo"
+            ? message("workspace", "detail.undoNotice")
+            : message("workspace", "detail.restoredVersion"),
         );
         setVersion(null);
         onChanged(record, r || undefined);
@@ -354,18 +517,14 @@ export default function MemoryDetail({
       setBusy(false);
     }
   }
-  async function exportRecord() {
-    if (!detail || editing || actionLock.current) return;
+
+  async function revealInFinder() {
+    if (!detail || actionLock.current) return;
     actionLock.current = true;
     setBusy(true);
     setError("");
-    setExportNotice("");
     try {
-      const path = await call<string | null>("memory_export", {
-        key: record,
-        expectedVersion: detail.current.id,
-      });
-      if (path) setExportNotice(message("workspace", "detail.exportedTo", { path }));
+      await call("vault_reveal", { relPath: detail.rel_path ?? null });
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -373,14 +532,52 @@ export default function MemoryDetail({
       setBusy(false);
     }
   }
-  if (detail?.state === "merged") return <section className="memory-detail-pane" aria-label={t("detail.mergedAria")}>
-    <div className="memory-detail-toolbar"><button className="detail-back" onClick={onBack}><Icon name="chevron" size={15} />{t("detail.backToList")}</button><span>{t("detail.mergedStatus")}</span></div>
-    <div className="memory-detail-scroll"><header className="memory-title-block"><h1>{detail.title}</h1><p>{t("detail.mergedText")}</p></header>
-      <MemoryReceipts record={record} onOpen={key => onChanged(key)} onRefresh={() => onChanged(record)} />
-      <ErrorNotice text={error} />
-    </div>
-  </section>;
+
+  async function openVaultLink(target: { kind: "wiki" | "raw"; relPath: string }) {
+    if (target.kind === "wiki") {
+      onChanged({ kind: "memory", id: target.relPath, rel_path: target.relPath });
+      return;
+    }
+    const rawId = target.relPath.split("/").pop()?.replace(/\.md$/i, "") || target.relPath;
+    try {
+      const evidence = await call<SourceEvidence>("discussion_source", {
+        source: { kind: "raw", id: rawId, rel_path: target.relPath },
+      });
+      setLinkedRaw(evidence);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  if (detail?.state === "merged") {
+    return (
+      <section className="memory-detail-pane" aria-label={t("detail.mergedAria")}>
+        <div className="memory-detail-toolbar">
+          <button className="detail-back" onClick={onBack}>
+            <Icon name="chevron" size={15} />
+            {t("detail.backToList")}
+          </button>
+          <span>{t("detail.mergedStatus")}</span>
+        </div>
+        <div className="memory-detail-scroll">
+          <header className="memory-title-block">
+            <h1>{detail.title}</h1>
+            <p>{t("detail.mergedText")}</p>
+          </header>
+          <MemoryReceipts
+            record={record}
+            onOpen={(key) => onChanged(key)}
+            onRefresh={() => onChanged(record)}
+          />
+          <ErrorNotice text={error} />
+        </div>
+      </section>
+    );
+  }
+
   const trashed = detail?.state === "trashed";
+  const isRawRecord = record.kind === "raw";
+
   return (
     <section className="memory-detail-pane" aria-label={t("detail.memoryAria")}>
       <div className="memory-detail-toolbar">
@@ -389,8 +586,18 @@ export default function MemoryDetail({
           {t("detail.backToList")}
         </button>
         {trashed && <span>{t("detail.trashStatus")}</span>}
-        {pendingDetail && <button className="quiet" onClick={() => { setDetail(pendingDetail); setPendingDetail(null); }}>{t("detail.newVersion")}</button>}
-        <div className="toolbar-actions" hidden={cleaning}>
+        {pendingDetail && (
+          <button
+            className="quiet"
+            onClick={() => {
+              setDetail(pendingDetail);
+              setPendingDetail(null);
+            }}
+          >
+            {t(pendingDetail.external_modified ? "detail.externalUpdatedBanner" : "detail.newVersion")}
+          </button>
+        )}
+        <div className="toolbar-actions">
           {detail &&
             (trashed ? (
               <>
@@ -407,43 +614,69 @@ export default function MemoryDetail({
               </>
             ) : (
               <>
-                <button className="detail-edit-action" aria-label={t("detail.edit")} disabled={busy || loading || editing} onClick={() => {
-                  if (pendingDetail) { setDetail(pendingDetail); setPendingDetail(null); }
-                  setEditing(true);
-                }}>
-                  <Icon name="pencil" size={15} />{t("detail.edit")}
-                </button>
-                <button className="detail-discuss-action" disabled={busy || loading || editing} onClick={() => {
-                  setError(""); setBusy(true);
-                  void onDiscuss(detail).catch(e => setError(errorText(e))).finally(() => setBusy(false));
-                }}><Icon name="chat" size={15} />{t("detail.discuss")}</button>
-                <span className="toolbar-divider" aria-hidden="true" />
-                <RecordNavigation record={record} onChanged={() => onChanged()} />
+                {!isRawRecord && (
+                  <>
+                    <button
+                      className="detail-edit-action"
+                      aria-label={t("detail.edit")}
+                      disabled={busy || loading || editing || !!detail.evicted_in_icloud}
+                      onClick={() => {
+                        if (pendingDetail) {
+                          setDetail(pendingDetail);
+                          setPendingDetail(null);
+                        }
+                        setEditing(true);
+                      }}
+                    >
+                      <Icon name="pencil" size={15} />
+                      {t("detail.edit")}
+                    </button>
+                    <button
+                      className="detail-discuss-action"
+                      disabled={busy || loading || editing}
+                      onClick={() => {
+                        setError("");
+                        setBusy(true);
+                        void onDiscuss(detail)
+                          .catch((e) => setError(errorText(e)))
+                          .finally(() => setBusy(false));
+                      }}
+                    >
+                      <Icon name="chat" size={15} />
+                      {t("detail.discuss")}
+                    </button>
+                    <span className="toolbar-divider" aria-hidden="true" />
+                    <RecordNavigation record={record} onChanged={() => onChanged()} />
+                  </>
+                )}
                 <MoreMenu>
-                  {onCopyContext && <button disabled={busy || loading || editing} onClick={() => onCopyContext({ memory_id: detail.key.id, version_id: detail.current.id, title: detail.title })}>{t("contextExport.title")}</button>}
-                  <button aria-label={t("detail.cleanup")} disabled={busy || loading || editing} onClick={() => setCleaning(true)}>{t("detail.cleanup")}</button>
+                  {!isRawRecord && onCopyContext && (
+                    <button
+                      disabled={busy || loading || editing}
+                      onClick={() =>
+                        onCopyContext({
+                          memory_id: detail.key.id,
+                          version_id: headToken(detail),
+                          title: detail.title,
+                        })
+                      }
+                    >
+                      {t("contextExport.title")}
+                    </button>
+                  )}
                   <button
-                    disabled={busy || loading || editing}
-                    title={
-                      editing
-                        ? t("detail.exportWhileEditingTitle")
-                        : t("detail.exportTitle")
-                    }
-                    onClick={() => void exportRecord()}
+                    disabled={busy || loading || !native}
+                    onClick={() => void revealInFinder()}
                   >
-                    {t("detail.exportMarkdown")}
+                    {t("detail.revealInFinder")}
                   </button>
-                  <button
-                    disabled={busy}
-                    onClick={() => setConfirmation("trash")}
-                  >
+                  <button disabled={busy} onClick={() => setConfirmation("trash")}>
                     {t("detail.moveToTrash")}
                   </button>
                 </MoreMenu>
               </>
             ))}
         </div>
-        {cleaning && <div className="cleanup-toolbar" ref={setCleanupToolbar} />}
       </div>
       <ErrorNotice text={error} />
       {!detail ? (
@@ -451,62 +684,147 @@ export default function MemoryDetail({
           title={loading ? t("detail.opening") : t("detail.unavailable")}
           text={loading ? t("detail.readLocal") : t("detail.unavailableText")}
         />
+      ) : detail.evicted_in_icloud && !editing ? (
+        <div className="memory-detail-scroll">
+          <Empty title={t("detail.icloudDownloadingTitle")} text={t("detail.icloudDownloadingText")}>
+            <button
+              className="outline-button"
+              onClick={() => {
+                void expireQueries(["library_detail"]).then(() =>
+                  setHeadRefresh((value) => value + 1),
+                );
+              }}
+            >
+              {t("detail.icloudRetry")}
+            </button>
+          </Empty>
+        </div>
       ) : (
-        <>
-          <div className="memory-detail-scroll">
-            <header className="memory-title-block">
-              <h1>
-                <Highlight text={detail.title} query={query} />
-              </h1>
-              <span className="eyebrow">
-                <Icon name="leaf" size={14} />
-                {t("detail.versionMeta", { actor: detail.current.reason === "cleanup" ? t("detail.cleanupConfirmed") : detail.current.actor === "user" ? (detail.current.reason === "create" ? t("detail.recordedByMe") : t("detail.editedByMe")) : t("detail.aiOrganized"), date: date(detail.current.created_at) })}
-              </span>
-            </header>
-            {!trashed && <MemoryCollections record={record} currentVersion={detail.current.id} onRefresh={() => onChanged()} />}
-            <div className="memory-reading-content">
-              {cleaning && cleanupToolbar && <MemoryCleanup key={detail.key.id} detail={detail} toolbar={cleanupToolbar}
-                onClose={() => setCleaning(false)}
-                onSaved={r => { setCleaning(false); setEditing(false); setReceipt(r); undoId.current = uid(); setNotice(message("workspace", "detail.cleanupSavedNotice")); onChanged(record, r); }} />}
-              {!cleaning &&
-                (editing && !trashed ? (
-                  <Editor
-                    detail={detail}
-                    onClose={() => setEditing(false)}
-                    onRefreshHead={async () => {
-                      try { await expireQueries(["library_detail"]); setHeadRefresh(value => value + 1); }
-                      catch (e) { setError(errorText(e)); }
-                    }}
-                    onSaved={(r) => {
-                      setEditing(false);
-                      setReceipt(r);
-                      undoId.current = uid();
-                      setNotice(message("workspace", "detail.savedNewVersion"));
-                      onChanged(record, r);
-                    }}
+        <div className="memory-detail-scroll">
+          <header className="memory-title-block">
+            <h1>
+              <Highlight text={detail.title} query={query} />
+            </h1>
+            <span className="eyebrow">
+              <Icon name="leaf" size={14} />
+              {t("detail.versionMeta", {
+                actor:
+                  detail.current.actor === "external"
+                    ? t("detail.editedByExternal")
+                    : detail.current.actor === "user"
+                      ? detail.current.reason === "create"
+                        ? t("detail.recordedByMe")
+                        : t("detail.editedByMe")
+                      : t("detail.aiOrganized"),
+                date: date(detail.current.created_at),
+              })}
+            </span>
+          </header>
+          {!trashed && !isRawRecord && <MemoryCollections record={record} />}
+          <div className="memory-reading-content">
+            {editing && !trashed ? (
+              <Editor
+                detail={detail}
+                missingOnDisk={missingOnDisk}
+                onClose={() => {
+                  setEditing(false);
+                  setMissingOnDisk(false);
+                }}
+                onRefreshHead={async () => {
+                  try {
+                    await expireQueries(["library_detail"]);
+                    setHeadRefresh((value) => value + 1);
+                  } catch (e) {
+                    setError(errorText(e));
+                  }
+                }}
+                onSaved={(r) => {
+                  setEditing(false);
+                  setMissingOnDisk(false);
+                  setReceipt(r);
+                  undoId.current = uid();
+                  setNotice(message("workspace", "detail.savedNewVersion"));
+                  onChanged(record, r);
+                }}
+              />
+            ) : (
+              <div>
+                <Markdown
+                  text={detail.body}
+                  query={query}
+                  currentPath={detail.rel_path || "wiki/page.md"}
+                  onNavigateLink={(target) => void openVaultLink(target)}
+                />
+              </div>
+            )}
+            {!editing && !isRawRecord && (
+              <>
+                {!trashed &&
+                  receipt?.status === "applied" &&
+                  receipt.after_version === detail.current.id && (
+                    <div className="memory-change-receipt" role="status">
+                      <Icon name="check" size={15} />
+                      <span>{t("detail.savedNewVersion")}</span>
+                      <button disabled={busy} onClick={() => void action("undo")}>
+                        {t("detail.undoChange")}
+                      </button>
+                    </div>
+                  )}
+                {!trashed && (
+                  <MemoryReceipts
+                    presentation="summary"
+                    currentVersion={headToken(detail)}
+                    excludedReceipt={receipt?.request_id}
+                    record={record}
+                    onOpen={(key) => onChanged(key)}
+                    onRefresh={() => onChanged(record)}
                   />
-                ) : (
-                  <div><Markdown text={detail.body} query={query} /></div>
-                ))}
-              {!cleaning && !editing && <>
-                {!trashed && receipt?.status === "applied" && receipt.after_version === detail.current.id && <div className="memory-change-receipt" role="status">
-                  <Icon name="check" size={15} /><span>{t(detail.current.reason === "cleanup" ? "detail.cleanupReceipt" : "detail.savedNewVersion")}</span>
-                  <button disabled={busy} onClick={() => void action("undo")}>{t("detail.undoChange")}</button>
-                </div>}
-                {!trashed && <MemoryReceipts presentation="summary" currentVersion={detail.current.id} excludedReceipt={receipt?.request_id} record={record} onOpen={key => onChanged(key)} onRefresh={() => onChanged(record)} />}
-                <MemoryEvidence detail={detail} revision={revision} query={query} busy={busy}
-                  onRefresh={onChanged} onOpenDiscussion={onOpenDiscussion}
-                  onRestoreArchive={value => { setArchive(value); actionId.current = uid(); setConfirmation("restore_archive"); }}
-                  onRestoreVersion={value => { setVersion(value); actionId.current = uid(); setConfirmation("restore_version"); }} />
-                {!trashed && <RelatedMemories
-                  collectionId={collectionId} paused={!!pendingDetail}
-                  key={detail.current.id} memoryId={detail.key.id} versionId={detail.current.id}
-                  onOpen={onChanged} onDiscuss={sources => onDiscuss(detail, sources)} />}
-              </>}
-
-            </div>
+                )}
+                <MemoryEvidence
+                  detail={detail}
+                  revision={revision}
+                  query={query}
+                  busy={busy}
+                  onRefresh={onChanged}
+                  onOpenDiscussion={onOpenDiscussion}
+                  onRestoreArchive={(value) => {
+                    setArchive(value);
+                    actionId.current = uid();
+                    setConfirmation("restore_archive");
+                  }}
+                  onRestoreVersion={(value) => {
+                    setVersion(value);
+                    actionId.current = uid();
+                    setConfirmation("restore_version");
+                  }}
+                />
+                {!trashed && (
+                  <RelatedMemories
+                    collectionId={collectionId}
+                    paused={!!pendingDetail}
+                    key={headToken(detail)}
+                    memoryId={detail.key.id}
+                    versionId={headToken(detail)}
+                    onOpen={onChanged}
+                    onDiscuss={(sources) => onDiscuss(detail, sources)}
+                  />
+                )}
+              </>
+            )}
           </div>
-        </>
+        </div>
+      )}
+      {linkedRaw && (
+        <Modal title={t("discussion.sourceTitle")} onClose={() => setLinkedRaw(null)}>
+          <h3>{linkedRaw.title}</h3>
+          <p className="field-help">
+            {t("discussion.sourceMeta", {
+              label: t("discussion.originalCapture"),
+              date: fullDate(linkedRaw.recorded_at),
+            })}
+          </p>
+          <p className="readable-text">{linkedRaw.text}</p>
+        </Modal>
       )}
       {confirmation && (
         <Modal
@@ -515,7 +833,9 @@ export default function MemoryDetail({
               ? t("detail.trashTitle")
               : confirmation === "purge"
                 ? t("detail.purgeTitle")
-                : confirmation === "restore_archive" ? t("detail.restoreArchiveTitle") : t("detail.restoreVersionTitle")
+                : confirmation === "restore_archive"
+                  ? t("detail.restoreArchiveTitle")
+                  : t("detail.restoreVersionTitle")
           }
           onClose={() => {
             if (!busy) setConfirmation(null);
@@ -528,7 +848,9 @@ export default function MemoryDetail({
                 ? t("detail.purgeBody", { product: "Memivy" })
                 : t("detail.restoreBody")}
           </p>
-          {confirmation === "restore_archive" && archive && <div className="readable-text">{archive.text}</div>}
+          {confirmation === "restore_archive" && archive && (
+            <div className="readable-text">{archive.text}</div>
+          )}
           <ErrorNotice text={error} />
           <div className="action-row">
             <button
@@ -540,11 +862,7 @@ export default function MemoryDetail({
               {t("detail.cancel")}
             </button>
             <button
-              className={
-                confirmation === "purge"
-                  ? "send-button destructive"
-                  : "send-button"
-              }
+              className={confirmation === "purge" ? "send-button destructive" : "send-button"}
               disabled={busy}
               onClick={() => void action(confirmation)}
             >

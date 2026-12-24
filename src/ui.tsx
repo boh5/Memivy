@@ -33,6 +33,9 @@ const paths: Record<string, string> = {
   refresh: "M3 10a9 9 0 0 1 15-5l3 3M21 3v5h-5M21 14a9 9 0 0 1-15 5l-3-3M3 21v-5h5",
   trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7",
   note: "M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h6",
+  inbox: "M4 4h16v12l-3 4H7l-3-4V4zm0 10h5l2 2h2l2-2h5",
+  checkup: "M9 11l2 2 4-4M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z",
+  external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
 };
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   return (

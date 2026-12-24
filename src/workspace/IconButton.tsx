@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Icon } from "../ui";
-import "./cleanup.css";
 
 /** Position top-layer action surfaces within the current window, including narrow panels. */
 export function positionActionPopup(anchor: HTMLElement, popup: HTMLElement, centered = false) {

@@ -93,10 +93,6 @@
   .collection-header h1 { font-size: 19px; }
 }
 
-.collection-recommendations { margin-top: 12px; padding-top: 11px; border-top: 1px solid #e8dfbe; }
-.collection-recommendations .quiet { padding: 3px 0; font-size: 11px; white-space: nowrap; }
-.collection-recommendations-error { display: flex; align-items: baseline; gap: 10px; margin-top: 8px; font-size: 11px; color: #807b6b; }
-
 /* Contextual feedback shares the existing reading and button palette. */
 .workspace-toast-region { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 80; pointer-events: none; max-width: calc(100vw - 40px); }
 .workspace-toast { display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 14px; background: #252527; color: white; box-shadow: 0 5px 22px #0002; font-size: 12px; pointer-events: auto; }
@@ -111,15 +107,245 @@
 .collection-choices>label:last-child,.suggestion-rows>article:last-child,.memory-history-entry:last-child{border-bottom:0}
 .memory-collections { margin: -8px 0 18px; }
 .memory-collections:empty {display:none;}
-.memory-collection-tags, .recommendation-tags {display:flex;align-items:center;gap:7px;flex-wrap:wrap;}
+.memory-collection-tags {display:flex;align-items:center;gap:7px;flex-wrap:wrap;}
 .collection-tag {display:inline-flex;background:#f5f3eb;border:1px solid #eae6d8;border-radius:20px;padding:5px 10px;font-size:11px;color:#77705c;}
-.memory-collections .collection-recommendations {border:0;margin:8px 0 0;padding:0;}
-.recommendation-label {font-size:11px;color:#999;}
-.recommendation-chip {display:inline-flex;align-items:center;border:1px dashed #dcd4bc;border-radius:20px;color:#867445;background:#fffdf5;}
-.recommendation-chip button {font-size:11px;padding:5px 9px;}
-.recommendation-chip button:hover {background:#fff4cc;border-radius:20px;}
-.recommendation-chip .recommendation-why {border-left:1px solid #ece5d2;padding:3px 8px;color:#9c937e;}
-.memory-collections .dismiss-recommendations {font-size:10px;color:#999;margin-left:4px;}
-.recommendation-reason {font-size:11px;color:#898374;line-height:1.7;margin:8px 0 0;}
 .row-organization-state {display:block;color:#a08c56;font-size:10px;margin-top:7px;}
 .row-organization-state:empty {display:none;}
+
+/* Minimal LLM Wiki surgical additions: Originals badge, pending strip, checkup card */
+.sidebar-pending-badge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #ffd02f;
+  color: #1c1c1e;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.list-heading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.list-checkup-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid #e7e8eb;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #555a6a;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.list-checkup-button:hover:not(:disabled) {
+  background: #fff8e0;
+  border-color: #ecd88e;
+  color: #746019;
+}
+.pending-inline-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 18px 2px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: #fff8e0;
+  border: 1px solid #f0e2a8;
+  color: #746019;
+  font-size: 11px;
+}
+.pending-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.pending-inline-strip .quiet {
+  color: #746019;
+  font-size: 11px;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.pending-compile-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #1c1c1e;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.pending-compile-btn:disabled {
+  opacity: 0.5;
+}
+.raw-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 10px 18px 8px;
+}
+.raw-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  color: #6b6f7e;
+  font-size: 11px;
+}
+.raw-filter-pill.active {
+  background: #1c1c1e;
+  border-color: #1c1c1e;
+  color: #ffffff;
+}
+.pending-count-pill {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ffd02f;
+  color: #1c1c1e;
+  font-size: 10px;
+  font-weight: 600;
+}
+.raw-row-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.raw-status-badge,
+.trash-kind-pill {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: #f3f4f6;
+  color: #6b6f7e;
+}
+.raw-status-badge.status-pending {
+  background: #fff4c4;
+  color: #746019;
+}
+.raw-status-badge.status-compiling {
+  background: #fff8e0;
+  color: #8c721d;
+}
+.raw-status-badge.status-compiled {
+  background: #edf7f1;
+  color: #187574;
+}
+.raw-status-badge.status-compile_failed {
+  background: #fbd4d4;
+  color: #600000;
+}
+.raw-compiled-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 18px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.raw-compiled-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.lint-proposal-card {
+  margin: 14px 0;
+  padding: 16px 18px;
+  border: 1px solid #ece3bc;
+  border-radius: 14px;
+  background: #fffdf5;
+}
+.lint-proposal-header strong {
+  font-size: 14px;
+  color: #1c1c1e;
+}
+.lint-proposal-header .field-help {
+  margin: 4px 0 12px;
+}
+.lint-merge-note {
+  margin: 0 0 10px;
+  color: #746019;
+}
+.lint-finding-list {
+  display: grid;
+  gap: 10px;
+}
+.lint-finding {
+  padding: 12px 14px;
+  border: 1px solid #eceef2;
+  border-radius: 10px;
+  background: #ffffff;
+}
+.lint-finding-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lint-finding-check {
+  margin: 0;
+  font-weight: 600;
+  color: #1c1c1e;
+}
+.lint-kind-pill,
+.lint-ask-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.lint-kind-pill {
+  background: #f3f4f6;
+  color: #555a6a;
+}
+.lint-ask-pill {
+  background: #fff4c4;
+  color: #746019;
+}
+.lint-finding-explanation {
+  font-size: 13px;
+  line-height: 1.7;
+  color: #42454c;
+  margin: 8px 0 6px;
+}
+.lint-finding-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lint-evidence-links {
+  display: inline-flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lint-diff-preview {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f0f2;
+}
+.meta-delta-list {
+  margin: 6px 0 10px;
+  padding-left: 18px;
+  font-size: 12px;
+  color: #555a6a;
+}
+.undo-conflict-reason {
+  color: #7a4b44;
+  font-size: 12px;
+}

@@ -116,7 +116,16 @@ export default function MemoryEvidence({ detail, revision, query, busy, onRefres
                           }}
                         >
                           <span>
-                            {t("detail.historyEntry", { version: archives.history.length - i, actor: v.reason === "cleanup" ? t("detail.historyCleanup") : v.actor === "user" ? t("detail.historyMe") : t("detail.historyAi"), current: v.id === detail.current.id ? t("detail.currentSuffix") : "" })}
+                            {t("detail.historyEntry", {
+                              version: archives.history.length - i,
+                              actor:
+                                v.actor === "external"
+                                  ? t("detail.historyExternal")
+                                  : v.actor === "user"
+                                    ? t("detail.historyMe")
+                                    : t("detail.historyAi"),
+                              current: v.id === detail.current.id ? t("detail.currentSuffix") : "",
+                            })}
                           </span>
                           <small>{fullDate(v.created_at)}</small>
                         </button>

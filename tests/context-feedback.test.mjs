@@ -32,20 +32,22 @@ test('a toast action can publish its result without the old toast clearing it',a
 });
 
 
-test('language changes update the existing export toast without publishing it again',async t=>{
+test('language changes update the existing trash toast without publishing it again',async t=>{
  const f=workspaceFixture(t,{native:true});await f.language('zh-CN');const Detail=f.load('src/workspace/MemoryDetail.tsx').default;
  const {default:Toast}=f.load('src/workspace/Toast.tsx');
  const view=f.mount(Detail,{record:f.keyA,onChanged(){},onDiscuss:async()=>{},onBack(){}}),toast=f.mount(Toast);
- f.overrides.memory_export=async()=>'/tmp/Original.md';
+ f.overrides.library_action=async()=>({revision:1});
  await f.settle();
- f.find(view,n=>n.type==='button'&&f.text(n)==='导出 Markdown').props.onClick();await f.settle();
- assert(f.text(toast.tree).includes('/tmp/Original.md'));
+ const trashBtn=()=>f.nodes(view.tree).filter(n=>n.type==='button'&&f.text(n)==='移到回收站').at(-1);
+ trashBtn().props.onClick();await f.settle();
+ trashBtn().props.onClick();await f.settle();
+ assert(f.text(toast.tree).includes('已移到回收站'));
  await f.language('en');
- assert(f.text(toast.tree).includes('exported'));
+ assert(f.text(toast.tree).includes('Memory moved to Trash.'));
  f.find(toast,n=>n.type==='button'&&n.props['aria-label']==='Dismiss notification').props.onClick();await f.settle();
  await f.language('zh-CN');
- assert(!f.text(toast.tree).includes('/tmp/Original.md'),'a dismissed export notification must stay dismissed');
- assert.equal(f.calls.filter(c=>c.name==='memory_export').length,1);
+ assert(!f.text(toast.tree).includes('已移到回收站'),'a dismissed notification must stay dismissed');
+ assert.equal(f.calls.filter(c=>c.name==='library_action').length,1);
 });
 
 test('discussion failures keep their recovery guidance across languages and preserve existing text',async t=>{

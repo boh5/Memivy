@@ -25,7 +25,13 @@ export function contextSourceFooter(snapshot: ContextExportSnapshot, labels: {
       const app = origin.app && !/[\/\\]/.test(origin.app) && !origin.app.trimStart().startsWith("~")
         ? `${labels.application}: ${heading(origin.app)}` : "";
       const file = origin.kind === "imported" && origin.file_name ? `${labels.file}: ${heading(origin.file_name)}` : "";
-      const attribution = [labels[origin.kind], role, confirmation, app, file].filter(Boolean).join(" · ");
+      const originLabel =
+        origin.kind === "voice"
+          ? labels.user
+          : origin.kind === "mcp"
+            ? labels.agent
+            : labels[origin.kind];
+      const attribution = [originLabel, role, confirmation, app, file].filter(Boolean).join(" · ");
       const recorded = origin.kind === "imported" ? labels.importedAt : labels.captured;
       return `${labels.source} ${sourceIndex + 1}: ${attribution}\n\n${web} · ${recorded}: ${formatDate(source.recorded_at)}`;
     });

@@ -27,7 +27,8 @@ test('background detail refresh keeps the reading toolbar enabled',async t=>{
  f.overrides.library_detail=()=>new Promise(()=>{});
  f.render(view,{...props,revision:1});await f.settle();
  assert.equal(f.find(view,n=>n.props['aria-label']==="Edit body").props.disabled,false);
- assert.equal(f.find(view,n=>n.props['aria-label']==="Clean up body").props.disabled,false);
+ assert.equal(f.find(view,n=>n.props.className==="detail-discuss-action").props.disabled,false);
+ assert(!f.nodes(view.tree).some(n=>n.props['aria-label']==="Clean up body"));
 });
 
 test('related results and selection survive refresh, but vanish when the source or scope changes',async t=>{

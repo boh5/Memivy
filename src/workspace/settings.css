@@ -117,3 +117,55 @@
 
 
 .model-settings input.settings-switch::after { content: ""; position: absolute; inset: -9px -3px; }
+.vault-location-card {
+  margin-top: 14px;
+  padding: 16px 18px;
+  border: 1px solid #e5e5e5;
+  border-radius: 12px;
+  background: #fafafa;
+}
+.vault-location-meta {
+  display: grid;
+  gap: 6px;
+}
+.vault-path {
+  display: inline-block;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #e5e5e5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: #2c2c34;
+  overflow-wrap: anywhere;
+}
+.vault-stats {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #6b6f7e;
+}
+.vault-actions {
+  margin-top: 12px;
+}
+.vault-actions .outline-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.vault-notice,
+.vault-legacy-card {
+  margin-top: 14px;
+}
+.vault-legacy-card strong {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.vault-mode-choices {
+  margin: 12px 0;
+  display: grid;
+  gap: 10px;
+}
+.auto-organize-setting {
+  margin-top: 6px;
+}

@@ -96,70 +96,78 @@ test('grouped undo conflicts remain actionable and retry reuses the request id w
   assert.equal(refreshed,1);assert.deepEqual(opened,['memory-b','a']);assert.equal(f.find(view,n=>n.type===Conflict).props.result,null);
 });
 
-const membershipReceipt={request_id:'membership-change',memory_id:null,before_version:null,after_version:null,record_after_version:null,status:'applied',action:'update_collection_members',logical_input_id:'membership-input',collection_changes:[{collection_id:'collection-a',before:{name:'Work',description:'',revision:1,archived:false},after:{name:'Work',description:'',revision:2,archived:false},added_memory_ids:['a'],removed_memory_ids:[]}]};
-
-test('a collection-only receipt appears beside the current memory and undoes the complete turn',async t=>{
-  const f=workspaceFixture(t);let refreshes=0;
-  f.overrides.memory_receipts=async()=>[membershipReceipt];
-  f.overrides.discussion_undo=async()=>({receipt:{action:'undo'},conflicts:[],collection_conflicts:[]});
-  const view=f.mount(f.load('src/workspace/MemoryReceipts.tsx').default,{record:f.keyA,presentation:'summary',currentVersion:'unchanged-body-version',onOpen(){},onRefresh(){refreshes++;}});await f.settle();
-  assert(f.text(view.tree).includes('Updated 1 collection'));
-  assert(!f.text(view.tree).includes('Memory updated'));
-  f.find(view,node=>node.type==='button'&&f.text(node)==='Undo this turn').props.onClick();await f.settle();
-  assert.equal(f.calls.find(call=>call.name==='discussion_undo').args.inputId,'membership-input');
-  assert.equal(f.calls.filter(call=>call.name==='library_action').length,0);
-  assert.equal(refreshes,1);
+test('change comparisons render frontmatter metadata deltas and blob_pruned fallback cleanly', async t => {
+  const f = workspaceFixture(t);
+  const receipt = { request_id: 'meta-req', memory_id: 'a', action: 'edit', status: 'applied', before_version: 'v0', after_version: 'v1', record_after_version: 'v1', logical_input_id: 'in-1' };
+  f.overrides.memory_receipts = async () => [receipt];
+  f.overrides.memory_receipt_changes = async () => [
+    {
+      rel_path: 'wiki/project-notes.md',
+      record_key: { kind: 'wiki', id: 'a' },
+      title: 'Project Notes v2',
+      op: 'update',
+      before_meta: { title: 'Project Notes', collections: ['Work'], pinned: false, summary: 'Old summary' },
+      after_meta: { title: 'Project Notes v2', collections: ['Work', 'Priority'], pinned: true, summary: 'New summary' },
+      before_body: 'Old body',
+      after_body: 'New body',
+      blob_pruned: false,
+    },
+    {
+      rel_path: 'wiki/archived-diff.md',
+      record_key: { kind: 'wiki', id: 'b' },
+      title: 'Archived Diff',
+      op: 'update',
+      before_body: null,
+      after_body: null,
+      blob_pruned: true,
+    },
+  ];
+  const view = f.mount(f.load('src/workspace/MemoryReceipts.tsx').default, { record: f.keyA, onOpen() {}, onRefresh() {} });
+  await f.settle();
+  f.find(view, n => n.type === 'button' && f.text(n) === 'View changes').props.onClick();
+  await f.settle();
+  const modal = f.find(view, n => n.props?.title === 'Memory changes');
+  const txt = f.text(modal);
+  assert(txt.includes('Project Notes → Project Notes v2'));
+  assert(txt.includes('Added to collections: Priority'));
+  assert(txt.includes('Pinned'));
+  assert(txt.includes('Summary updated'));
+  assert(txt.includes('Old body') && txt.includes('New body'));
+  assert(txt.includes('Earlier body comparison was automatically pruned'));
 });
 
-test('an undone collection receipt stays reviewable without implying the current membership or body changed',async t=>{
-  const f=workspaceFixture(t),row={...membershipReceipt,status:'undone'};
-  f.overrides.memory_receipts=async()=>[row];
-  f.overrides.memory_receipt_changes=async()=>[{receipt:row,before:null,after:null}];
-  const ReceiptView=f.load('src/workspace/MemoryReceipts.tsx').default;
-  const props={record:f.keyA,presentation:'history',currentVersion:'v1',onOpen(){},onRefresh(){}};
-  const view=f.mount(ReceiptView,props);await f.settle();
-  assert(f.text(view.tree).includes('Changes undone'));
-  assert(!f.text(view.tree).includes('memory restored'));
-  assert(!f.nodes(view.tree).some(node=>node.type==='button'&&f.text(node)==='Undo this turn'));
-  f.find(view,node=>node.type==='button'&&f.text(node)==='View changes').props.onClick();await f.settle();
-  assert(f.text(view.tree).includes('The details below show the original changes.'));
-  const summary=f.mount(ReceiptView,{...props,presentation:'summary'});await f.settle();
-  assert(!f.text(summary.tree).includes('Updated 1 collection'));
-});
-
-test('a collection change refreshes receipt status even when the memory version is unchanged',async t=>{
-  let event=null,revision=0,reads=0;
-  const f=workspaceFixture(t,{modules:{'./resources':{useResourceVersion(deps){return event&&deps.some(want=>want.domain===event.domain&&(!want.entity||want.entity===event.entity))?revision:0;}}}});
-  f.overrides.memory_receipts=async()=>{reads++;return [{...membershipReceipt,status:event?'undone':'applied'}];};
-  const props={record:f.keyA,presentation:'history',currentVersion:'stable-memory-version',onOpen(){},onRefresh(){}};
-  const view=f.mount(f.load('src/workspace/MemoryReceipts.tsx').default,props);await f.settle();
-  assert(f.text(view.tree).includes('Updated 1 collection'));
-  event={domain:'collection',entity:'collection-a'};revision++;f.render(view,props);await f.settle();
-  assert.equal(reads,2);
-  assert(f.text(view.tree).includes('Changes undone'));
-  assert(!f.text(view.tree).includes('Updated 1 collection'));
-});
-
-test('expanded collection members follow renamed deleted and restored memories without losing expansion',async t=>{
-  let revision=0,title='Original title',removed=false;
-  const opened=[];
-  const f=workspaceFixture(t,{modules:{'./resources':{useResourceVersion(deps){return deps.some(want=>want.domain==='memory'&&want.entity==='memory:a')?revision:0;}}}});
-  f.overrides.library_detail=async()=>{if(removed)throw {code:'unavailable'};return {title};};
-  const summary=f.mount(f.load('src/workspace/CollectionChanges.tsx').default,{changes:membershipReceipt.collection_changes,onOpenRecord:key=>opened.push(key.id)});
-  const child=f.find(summary,node=>typeof node.type==='function'&&node.props.ids?.[0]==='a');
-  const view=f.mount(child.type,child.props);
-  f.find(view,node=>node.type==='button'&&node.props['aria-expanded']===false).props.onClick();await f.settle();
-  assert(f.text(view.tree).includes('Original title'));
-  title='Renamed elsewhere';revision++;f.render(view,child.props);await f.settle();
-  assert(!f.text(view.tree).includes('Original title'));
-  f.find(view,node=>node.type==='button'&&f.text(node)===title).props.onClick();
-  assert.deepEqual(opened,['a']);
-  removed=true;revision++;f.render(view,child.props);await f.settle();
-  assert(f.nodes(view.tree).some(node=>node.type==='button'&&node.props.disabled));
-  assert(!f.text(view.tree).includes(title));
-  removed=false;revision++;f.render(view,child.props);await f.settle();
-  assert.equal(f.find(view,node=>node.type==='button'&&f.text(node)===title).props.disabled,false);
-  assert(f.find(view,node=>node.type==='button'&&node.props['aria-expanded']===true));
+test('structured UndoConflict displays localized messages for all 6 conflict reasons', async t => {
+  const f = workspaceFixture(t);
+  const { UndoConflicts } = f.load('src/workspace/MemoryChanges.tsx');
+  const reasons = [
+    ['newer_edit', 'Has newer edits'],
+    ['external_edit', 'Modified outside Memivy'],
+    ['draft_active', 'Currently open with an unsaved draft'],
+    ['deleted', 'Deleted or moved'],
+    ['icloud_dataless', 'Not downloaded from iCloud yet'],
+    ['blob_pruned', 'Earlier version snapshot was pruned'],
+  ];
+  const opened = [];
+  const conflicts = reasons.map(([reason], i) => ({
+    rel_path: `wiki/page-${i}.md`,
+    record_key: { kind: 'wiki', id: `w-${i}` },
+    title: `Page ${i}`,
+    reason,
+  }));
+  const view = f.mount(UndoConflicts, { result: { receipt: null, conflicts }, onOpenRecord: key => opened.push(key) });
+  await f.settle();
+  const enText = f.text(view.tree);
+  for (const [, expected] of reasons) assert(enText.includes(expected), `missing EN conflict reason: ${expected}`);
+  f.find(view, n => n.type === 'button' && f.text(n) === 'Page 2').props.onClick();
+  assert.deepEqual(opened, [{ kind: 'wiki', id: 'w-2' }]);
+  await f.language('zh-CN');
+  const zhText = f.text(view.tree);
+  assert(zhText.includes('已有更新的编辑'));
+  assert(zhText.includes('已在外部被修改'));
+  assert(zhText.includes('有未保存的编辑草稿'));
+  assert(zhText.includes('已被删除或移出'));
+  assert(zhText.includes('尚未从 iCloud 下载到本机'));
+  assert(zhText.includes('旧版快照已自动清理'));
 });
 
 for (const presentation of ['summary', 'history']) test(`${presentation} import receipts name the whole batch before undoing it`, async t => {
