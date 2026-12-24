@@ -12,10 +12,12 @@ export default function VaultSettings({
   disabled,
   onBusyChange,
   onChanged,
+  onVaultSwitched,
 }: {
   disabled: boolean;
   onBusyChange: (busy: boolean) => void;
   onChanged: () => void;
+  onVaultSwitched?: () => void;
 }) {
   const { t } = useTranslation("settings");
   const revision = useResourceVersion([{ domain: "vault" }, { domain: "memory" }, { domain: "raw" }]);
@@ -66,6 +68,7 @@ export default function VaultSettings({
         setInfo(next);
         setPickerOpen(false);
         setNotice(message("settings", "vault.locationChanged", { path: next.path }));
+        if (mode === "switch") onVaultSwitched?.();
         onChanged();
       }
     });
@@ -86,6 +89,7 @@ export default function VaultSettings({
           path: result.backup_path,
         }),
       );
+      onVaultSwitched?.();
       onChanged();
     });
   }
@@ -126,7 +130,10 @@ export default function VaultSettings({
               <button
                 className="outline-button"
                 disabled={disabled || busy || !native}
-                onClick={() => setPickerOpen(true)}
+                onClick={() => {
+                  setError("");
+                  setPickerOpen(true);
+                }}
               >
                 {t("vault.changeLocation")}
               </button>
@@ -185,7 +192,10 @@ export default function VaultSettings({
         <Modal
           title={t("vault.changeDialogTitle")}
           onClose={() => {
-            if (!busy) setPickerOpen(false);
+            if (!busy) {
+              setError("");
+              setPickerOpen(false);
+            }
           }}
         >
           <p>{t("vault.changeDialogDescription")}</p>
@@ -224,7 +234,10 @@ export default function VaultSettings({
             <button
               className="quiet"
               disabled={busy}
-              onClick={() => setPickerOpen(false)}
+              onClick={() => {
+                setError("");
+                setPickerOpen(false);
+              }}
             >
               {t("actions.cancel")}
             </button>

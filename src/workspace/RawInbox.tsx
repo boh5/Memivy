@@ -80,6 +80,14 @@ export default function RawInbox({
   const [reload, setReload] = useState(0);
   const sequence = useRef(0);
   const lock = useRef(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setFilter(initialFilter);
@@ -202,12 +210,17 @@ export default function RawInbox({
               ...(result?.revision !== undefined ? { revision: result.revision } : {}),
             },
           })
-            .then(() => {
+            .then(async () => {
+              await expireQueries(["raw_list", "vault_info", "library_query"]);
               notify(message("workspace", "originals.restoredNotice"));
-              setReload((v) => v + 1);
-              onChanged();
+              if (mounted.current) {
+                setReload((v) => v + 1);
+                onChanged();
+              }
             })
-            .catch((e) => setError(errorText(e)));
+            .catch((e) =>
+              notify(message("workspace", "originals.undoTrashFailed", { error: errorText(e) })),
+            );
         },
         8000,
       );

@@ -886,6 +886,29 @@ export default function App() {
           initialPage={settingsInitialPage}
           onClose={() => setSettingsOpen(false)}
           onChanged={refresh}
+          onVaultSwitched={() => {
+            setSelected(null);
+            setSelectedQuery("");
+            setTopic(null);
+            setCollectionId(null);
+            setPendingReceipt(null);
+            setRecallOpen(false);
+            setRecallQuick(false);
+            setContextExport(null);
+            setPage("library");
+            void expireQueries([
+              "vault_info",
+              "library_query",
+              "library_detail",
+              "raw_list",
+              "navigation_collections",
+              "navigation_pins",
+              "discussion_topics",
+            ])
+              .then(() => call<VaultInfo>("vault_info"))
+              .then((updated) => setVaultInfo(updated))
+              .catch(() => {});
+          }}
           onRestore={(id) => {
             setSettingsOpen(false);
             setRestoreId(id);

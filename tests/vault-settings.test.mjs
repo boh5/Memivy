@@ -151,3 +151,75 @@ test('Settings and ModelOverview contain zero embedding UI and toggle autoCompil
   assert(!f.text(storage.tree).toLowerCase().includes('bge'));
   assert(!f.text(storage.tree).toLowerCase().includes('embedding'));
 });
+
+test('VaultSettings clears earlier reveal error before opening picker and triggers onVaultSwitched on switch (not move)', async t => {
+  const f = workspaceFixture(t, { native: true });
+  let info = {
+    path: '/Users/bo/Memivy',
+    wiki_count: 2,
+    raw_count: 3,
+    pending_count: 0,
+    last_lint_at: null,
+    synced_folder_kind: 'none',
+    tcc_protected: false,
+    legacy_db_status: 'none',
+    legacy_counts: null,
+    obsolete_embedding_cache_bytes: 0,
+  };
+  f.overrides.vault_info = async () => info;
+  f.overrides.vault_reveal = async () => { throw 'Finder reveal failed'; };
+  f.overrides.vault_pick_folder = async ({ mode }) => {
+    info = { ...info, path: mode === 'move' ? '/Users/bo/Moved' : '/Users/bo/Switched' };
+    return info;
+  };
+  let switched = 0;
+  const view = f.mount(f.load('src/workspace/VaultSettings.tsx').default, {
+    disabled: false,
+    onBusyChange() {},
+    onChanged() {},
+    onVaultSwitched: () => switched++,
+  });
+  await f.settle();
+  f.find(view, n => n.type === 'button' && f.text(n).includes('Reveal in Finder')).props.onClick();
+  await f.settle();
+  assert(f.nodes(view.tree).some(n => n.props?.text === 'Finder reveal failed'));
+
+  // Opening picker clears the previous reveal error so it cannot bleed into the modal
+  f.find(view, n => n.type === 'button' && f.text(n) === 'Change location…').props.onClick();
+  await f.settle();
+  assert(!f.nodes(view.tree).some(n => n.props?.text === 'Finder reveal failed'));
+
+  f.find(view, n => n.type === 'button' && f.text(n) === 'Move folder…').props.onClick();
+  await f.settle();
+  assert.equal(switched, 0, 'move keeps the same vault identity');
+
+  f.find(view, n => n.type === 'button' && f.text(n) === 'Change location…').props.onClick();
+  await f.settle();
+  f.find(view, n => n.type === 'button' && f.text(n) === 'Choose folder…').props.onClick();
+  await f.settle();
+  assert.equal(switched, 1, 'switch notifies workspace to clear stale selections');
+});
+
+test('ModelCapability reconciles autoCompile when models revision updates externally', async t => {
+  const f = workspaceFixture(t, { native: true });
+  const llm = { source: 'service', provider: 'openai_compatible', base_url: 'http://localhost:1234/v1', has_key: true, model: 'gpt-5', dimensions: null, disable_reasoning: false, max_output_tokens: null, output_token_parameter: 'max_tokens' };
+  const props = {
+    kind: 'llm',
+    models: { revision: 'r1', llm, voice: null, auto_compile: true },
+    draft: llm,
+    voice: null,
+    onBusy() {},
+    onModels() {},
+    onSaved() {},
+    onRefresh: async () => {},
+    onDesktop() {},
+    setDraft() {},
+  };
+  const view = f.mount(f.load('src/workspace/ModelCapability.tsx').default, props);
+  await f.settle();
+  assert.equal(f.find(view, n => n.type === 'input' && n.props['aria-label'] === 'Auto-organize new notes').props.checked, true);
+
+  f.render(view, { ...props, models: { revision: 'r2', llm, voice: null, auto_compile: false } });
+  await f.settle();
+  assert.equal(f.find(view, n => n.type === 'input' && n.props['aria-label'] === 'Auto-organize new notes').props.checked, false);
+});

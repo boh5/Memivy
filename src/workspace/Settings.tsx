@@ -30,12 +30,14 @@ export default function SettingsPanel({
   onClose,
   onRestore,
   onChanged,
+  onVaultSwitched,
   initialPage = "general",
 }: {
   initialPage?: Page;
   onClose: () => void;
   onRestore: (id: string) => void;
   onChanged: () => void;
+  onVaultSwitched?: () => void;
 }) {
   const { t } = useTranslation("settings");
   const [page, setPage] = useState<Page>(initialPage);
@@ -282,6 +284,7 @@ export default function SettingsPanel({
                 disabled={busy || backupBusy || mcpBusy || repairing}
                 onBusyChange={setVaultBusy}
                 onChanged={onChanged}
+                onVaultSwitched={onVaultSwitched}
               />
               <BackupSettings
                 disabled={busy || vaultBusy || mcpBusy || repairing}

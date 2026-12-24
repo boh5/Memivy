@@ -7,35 +7,63 @@ import "./markdown.css";
 import type { Source } from "./api";
 import { useTranslation } from "react-i18next";
 
-const MEMIVY_URL = /^memivy:\/\/(wiki|raw|source\/(?:capture|version))\/([a-zA-Z0-9._-]+)$/i;
+const MEMIVY_WIKI_OR_RAW =
+  /^memivy:\/\/(?:(wiki)\/(ext:[0-9a-f]{12}|[a-zA-Z0-9][a-zA-Z0-9_-]*)|(raw)\/([a-zA-Z0-9][a-zA-Z0-9_-]*))$/i;
+const MEMIVY_LEGACY_SOURCE = /^memivy:\/\/source\/(capture|version)\/([0-9a-f-]{36})$/i;
 const RELATIVE_MD = /^(?:\.\.?\/)+[^?#\s]+\.md(?:#[^#\s]*)?$/i;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
-/** Resolve a relative Markdown link inside a vault file while blocking escapes outside the vault root. */
+/** Resolve a relative Markdown link inside a vault file while blocking escapes outside wiki/ or raw/. */
 export function resolveVaultRelativeLink(
   currentPath: string,
   href: string,
 ): { kind: "wiki" | "raw"; relPath: string } | null {
   if (!href || !RELATIVE_MD.test(href)) return null;
   const cleanHref = href.split("#")[0];
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanHref) || cleanHref.startsWith("/") || cleanHref.includes("\\")) {
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanHref) ||
+    cleanHref.startsWith("/") ||
+    cleanHref.includes("\\") ||
+    /%(?:2f|5c|00)/i.test(cleanHref)
+  ) {
     return null;
   }
-  const baseParts = currentPath.replace(/^\/+/, "").split("/").filter(Boolean);
+  const baseParts = currentPath.normalize("NFC").replace(/^\/+/, "").split("/").filter(Boolean);
   if (baseParts.length) baseParts.pop();
   const stack = [...baseParts];
-  for (const segment of cleanHref.split("/")) {
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      if (!stack.length) return null; // Attempted traversal above vault root
+  for (const rawSegment of cleanHref.split("/")) {
+    if (!rawSegment) continue;
+    if (rawSegment === ".") continue;
+    if (rawSegment === "..") {
+      if (!stack.length) return null;
       stack.pop();
-    } else {
-      stack.push(segment);
+      continue;
     }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment).normalize("NFC");
+    } catch {
+      return null;
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.startsWith(".") ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      CONTROL_CHARS.test(decoded)
+    ) {
+      return null;
+    }
+    stack.push(decoded);
   }
   if (!stack.length) return null;
   const relPath = stack.join("/");
-  if (relPath.startsWith("raw/") && relPath.endsWith(".md")) return { kind: "raw", relPath };
-  if (relPath.startsWith("wiki/") && relPath.endsWith(".md")) return { kind: "wiki", relPath };
+  if (!relPath.toLowerCase().endsWith(".md")) return null;
+  if (relPath.startsWith("wiki/_index/")) return null;
+  if (relPath.startsWith("raw/")) return { kind: "raw", relPath };
+  if (relPath.startsWith("wiki/")) return { kind: "wiki", relPath };
   return null;
 }
 
@@ -52,7 +80,7 @@ const LinkContext = createContext<{
 function SourceLink({ children, href }: { children?: ReactNode; href?: string }) {
   const ctx = useContext(LinkContext);
   if (href) {
-    const legacy = href.match(/^memivy:\/\/source\/(capture|version)\/([0-9a-f-]{36})$/i);
+    const legacy = href.match(MEMIVY_LEGACY_SOURCE);
     if (legacy) {
       const source: Source = { kind: legacy[1] as "capture" | "version", id: legacy[2] };
       const available = ctx.sources.some(
@@ -68,9 +96,11 @@ function SourceLink({ children, href }: { children?: ReactNode; href?: string })
         </button>
       );
     }
-    const stable = href.match(/^memivy:\/\/(wiki|raw)\/([a-zA-Z0-9._-]+)$/i);
+    const stable = href.match(MEMIVY_WIKI_OR_RAW);
     if (stable) {
-      const source: Source = { kind: stable[1].toLowerCase() as "wiki" | "raw", id: stable[2] };
+      const source: Source = stable[1]
+        ? { kind: "wiki", id: stable[2] }
+        : { kind: "raw", id: stable[4] };
       const listed = ctx.sources.find((c) => c.source.kind === source.kind && c.source.id === source.id);
       const available = listed ? listed.available : true;
       return (
@@ -112,7 +142,9 @@ function SourceLink({ children, href }: { children?: ReactNode; href?: string })
 }
 
 export function urlTransform(url: string) {
-  if (MEMIVY_URL.test(url) || RELATIVE_MD.test(url)) return url;
+  if (MEMIVY_WIKI_OR_RAW.test(url) || MEMIVY_LEGACY_SOURCE.test(url)) return url;
+  if (RELATIVE_MD.test(url)) return url;
+  if (/^memivy:/i.test(url)) return "";
   return defaultUrlTransform(url);
 }
 

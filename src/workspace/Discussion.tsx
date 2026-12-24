@@ -109,6 +109,7 @@ export function LintProposalCard({
   turnId,
   findings,
   hasMore = false,
+  processing = false,
   onSource,
   onOpenRecord,
   onRefresh,
@@ -118,15 +119,23 @@ export function LintProposalCard({
   turnId: string;
   findings: LintFinding[];
   hasMore?: boolean;
+  processing?: boolean;
   onSource: (source: Source) => void;
   onOpenRecord: (key: Key) => void;
   onRefresh: () => void;
   onNextBatch?: () => void;
 }) {
   const { t } = useTranslation("workspace");
+  const [appliedIds, setAppliedIds] = useState<string[]>([]);
+  const isAppliedFinding = (item: LintFinding) =>
+    item.status === "applied" || appliedIds.includes(item.id);
   const actionable = findings.filter(
-    (item) => item.resolution_mode === "proposed_ops" && item.status !== "applied",
+    (item) =>
+      item.resolution_mode === "proposed_ops" &&
+      item.status !== "dismissed" &&
+      !isAppliedFinding(item),
   );
+  const seenIds = useRef<Set<string>>(new Set(findings.map((item) => item.id)));
   const [selected, setSelected] = useState<string[]>(() =>
     actionable
       .filter((item) => !item.destructive && item.kind !== "duplicate")
@@ -134,12 +143,43 @@ export function LintProposalCard({
   );
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
-  const [applied, setApplied] = useState(false);
   const [conflicts, setConflicts] = useState<LintApplyResult | null>(null);
   const [error, setError] = useNotice();
   const requestId = useRef(uid());
   const lock = useRef(false);
 
+  useEffect(() => {
+    const newSafe: string[] = [];
+    const inactive = new Set<string>();
+    for (const item of findings) {
+      if (item.status === "applied" || item.status === "dismissed" || appliedIds.includes(item.id)) {
+        inactive.add(item.id);
+      }
+      if (!seenIds.current.has(item.id)) {
+        seenIds.current.add(item.id);
+        if (
+          item.resolution_mode === "proposed_ops" &&
+          item.status !== "applied" &&
+          item.status !== "dismissed" &&
+          !item.destructive &&
+          item.kind !== "duplicate"
+        ) {
+          newSafe.push(item.id);
+        }
+      }
+    }
+    if (newSafe.length || inactive.size) {
+      setSelected((prev) => {
+        const next = prev.filter((id) => !inactive.has(id));
+        for (const id of newSafe) {
+          if (!next.includes(id)) next.push(id);
+        }
+        return next.length === prev.length && next.every((v, i) => v === prev[i]) ? prev : next;
+      });
+    }
+  }, [findings, appliedIds]);
+
+  const anyApplied = appliedIds.length > 0 || findings.some((item) => item.status === "applied");
   const hasDestructive = actionable.some((item) => item.destructive || item.kind === "duplicate");
 
   function toggle(id: string) {
@@ -147,22 +187,24 @@ export function LintProposalCard({
   }
 
   async function applySelected() {
-    if (lock.current || !selected.length) return;
+    if (lock.current || processing || !selected.length) return;
     lock.current = true;
     setBusy(true);
     setError("");
     setConflicts(null);
+    const chosen = [...selected];
     try {
       const result = await call<LintApplyResult>("lint_apply", {
         topicId,
         turnId,
-        findingIds: selected,
+        findingIds: chosen,
         requestId: requestId.current,
       });
       if (result.conflicts.length) {
         setConflicts(result);
       } else {
-        setApplied(true);
+        setAppliedIds((prev) => [...new Set([...prev, ...chosen])]);
+        setSelected((prev) => prev.filter((id) => !chosen.includes(id)));
         requestId.current = uid();
         onRefresh();
       }
@@ -180,13 +222,13 @@ export function LintProposalCard({
         <strong>{t("checkup.heading")}</strong>
         <p className="field-help">{t("checkup.help")}</p>
       </div>
-      {hasDestructive && !applied && (
+      {hasDestructive && (
         <p className="field-help lint-merge-note">{t("checkup.mergeUncheckedNote")}</p>
       )}
       <div className="lint-finding-list">
         {findings.map((finding) => {
           const isProposal = finding.resolution_mode === "proposed_ops";
-          const isApplied = applied || finding.status === "applied";
+          const isApplied = isAppliedFinding(finding);
           const checked = selected.includes(finding.id);
           const open = !!expanded[finding.id];
           return (
@@ -197,7 +239,7 @@ export function LintProposalCard({
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={busy}
+                      disabled={busy || processing}
                       onChange={() => toggle(finding.id)}
                     />
                     <span>{finding.title}</span>
@@ -206,6 +248,7 @@ export function LintProposalCard({
                   <strong>{finding.title}</strong>
                 )}
                 <span className="lint-kind-pill">{t(findingKindKey(finding.kind))}</span>
+                {isApplied && <span className="lint-ask-pill">{t("checkup.applied")}</span>}
                 {!isProposal && <span className="lint-ask-pill">{t("checkup.askUserBadge")}</span>}
               </div>
               <p className="lint-finding-explanation">{finding.explanation}</p>
@@ -248,25 +291,24 @@ export function LintProposalCard({
       <UndoConflicts result={conflicts} onOpenRecord={onOpenRecord} />
       <ErrorNotice text={error} />
       <div className="action-row lint-proposal-actions">
-        {applied ? (
+        {actionable.length > 0 && (
+          <button
+            className="send-button"
+            disabled={busy || processing || !selected.length}
+            onClick={() => void applySelected()}
+          >
+            {busy
+              ? t("checkup.applying")
+              : t("checkup.applySelected", { count: selected.length })}
+          </button>
+        )}
+        {anyApplied && actionable.length === 0 && (
           <span className="field-help" role="status">
             {t("checkup.applied")}
           </span>
-        ) : (
-          actionable.length > 0 && (
-            <button
-              className="send-button"
-              disabled={busy || !selected.length}
-              onClick={() => void applySelected()}
-            >
-              {busy
-                ? t("checkup.applying")
-                : t("checkup.applySelected", { count: selected.length })}
-            </button>
-          )
         )}
         {hasMore && onNextBatch && (
-          <button className="outline-button" disabled={busy} onClick={onNextBatch}>
+          <button className="outline-button" disabled={busy || processing} onClick={onNextBatch}>
             {t("checkup.continueNextBatch")}
           </button>
         )}
@@ -645,12 +687,13 @@ export default function Discussion({
               )}
               {m.role === "assistant" && (
                 <>
-                  {!!m.lint_findings?.length && !m.receipts.length && (
+                  {!!m.lint_findings?.length && (
                     <LintProposalCard
                       topicId={topic.id}
                       turnId={m.turn_id}
                       findings={m.lint_findings}
                       hasMore={m.lint_has_more}
+                      processing={m.status === "processing"}
                       onSource={(ref) => setSource({ ...ref, messageId: m.id })}
                       onOpenRecord={onOpenRecord}
                       onRefresh={refresh}

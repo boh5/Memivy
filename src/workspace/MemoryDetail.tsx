@@ -84,8 +84,13 @@ function Editor({
         draft.update({ expected_version: overrideExpected });
       }
       const value = await draft.flush();
+      const expectedVersion = missingOnDisk
+        ? null
+        : overrideExpected !== undefined
+          ? overrideExpected
+          : value.expected_version;
       const r = await call<Receipt>("library_edit", {
-        draft: overrideExpected ? { ...value, expected_version: overrideExpected } : value,
+        draft: { ...value, expected_version: expectedVersion },
       });
       await draft.clear(value.request_id);
       setLatest(null);
@@ -535,7 +540,15 @@ export default function MemoryDetail({
 
   async function openVaultLink(target: { kind: "wiki" | "raw"; relPath: string }) {
     if (target.kind === "wiki") {
-      onChanged({ kind: "memory", id: target.relPath, rel_path: target.relPath });
+      try {
+        const loaded = await call<Detail>("library_detail", {
+          key: { kind: "wiki", id: target.relPath, rel_path: target.relPath },
+          archives: false,
+        });
+        onChanged(loaded.key);
+      } catch (e) {
+        setError(errorText(e));
+      }
       return;
     }
     const rawId = target.relPath.split("/").pop()?.replace(/\.md$/i, "") || target.relPath;
@@ -761,7 +774,8 @@ export default function MemoryDetail({
               <>
                 {!trashed &&
                   receipt?.status === "applied" &&
-                  receipt.after_version === detail.current.id && (
+                  (receipt.after_version === headToken(detail) ||
+                    receipt.after_version === detail.current.id) && (
                     <div className="memory-change-receipt" role="status">
                       <Icon name="check" size={15} />
                       <span>{t("detail.savedNewVersion")}</span>
