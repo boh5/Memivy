@@ -1,6 +1,6 @@
 // Build self-contained sidecars; never include local runtime data or config.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, copyFileSync, chmodSync } from 'node:fs';
+import { mkdirSync, copyFileSync, chmodSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { withRustPath } from './rust-env.mjs';
@@ -40,3 +40,4 @@ for (let i = 0; i < names.length; i++) {
   copyFileSync(executables[i], binary);
   chmodSync(binary, 0o755);
 }
+rmSync(path.join(folder, 'memivy-embedding-aarch64-apple-darwin'), { force: true });

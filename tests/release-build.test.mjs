@@ -67,6 +67,7 @@ function sidecarCargo(f, {missing, wrongArch} = {}) {
 }
 test('release sidecars share one Cargo build and the app target with a custom directory', {skip:!supported}, t=>{
   const f=fixture(t);sidecarCargo(f);
+  f.put('src-tauri/binaries/memivy-embedding-aarch64-apple-darwin','STALE EMBEDDING');
   const result=f.run('prepare-mcp.mjs');assert.equal(result.status,0,result.stderr);
   const calls=readFileSync(path.join(f.root,'cargo-calls.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.length,1,'sidecars must share a single dependency graph');
@@ -75,6 +76,7 @@ test('release sidecars share one Cargo build and the app target with a custom di
   for(const name of ['memivy-mcp','memivy-speech']) {
     assert.equal(readFileSync(path.join(f.root,`src-tauri/binaries/${name}-aarch64-apple-darwin`),'utf8'),'FRESH '+name);
   }
+  assert(!existsSync(path.join(f.root,'src-tauri/binaries/memivy-embedding-aarch64-apple-darwin')));
 });
 test('development helpers are built beside the default Cargo debug app', {skip:!supported}, t=>{
   const f=fixture(t);sidecarCargo(f);

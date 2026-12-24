@@ -974,37 +974,77 @@ fn build_focus_block(store: &VaultStore, execution: &state::TurnExecution) -> Va
     let mut focused = Vec::new();
     let mut omitted = Vec::new();
     for path in &execution.focused_paths {
-        match resolve_wiki_ref(store, path) {
-            Ok(detail) => {
-                let entry = json!({
+        let is_raw_hint = path.starts_with("raw/");
+        if !is_raw_hint && let Ok(detail) = resolve_wiki_ref(store, path) {
+            let entry = json!({
+                "kind": "wiki",
+                "rel_path": detail.record_key.rel_path,
+                "page_id": detail.record_key.id,
+                "citation_url": wiki_citation_url(&detail.record_key.id),
+                "content_sha256": detail.content_sha256,
+                "title": detail.title,
+                "collections": detail.collections,
+                "has_imported": detail.has_imported,
+                "body": detail.body,
+                "read_start": 0,
+                "read_end": detail.body.chars().count(),
+                "total_chars": detail.body.chars().count()
+            });
+            let bytes = entry.to_string().len();
+            if used + bytes > FOCUS_BUDGET {
+                omitted.push(json!({
+                    "kind": "wiki",
                     "rel_path": detail.record_key.rel_path,
                     "page_id": detail.record_key.id,
-                    "citation_url": wiki_citation_url(&detail.record_key.id),
-                    "content_sha256": detail.content_sha256,
                     "title": detail.title,
-                    "collections": detail.collections,
-                    "has_imported": detail.has_imported,
-                    "body": detail.body,
-                    "read_start": 0,
-                    "read_end": detail.body.chars().count(),
-                    "total_chars": detail.body.chars().count()
-                });
-                let bytes = entry.to_string().len();
-                if used + bytes > FOCUS_BUDGET {
-                    omitted.push(json!({
-                        "rel_path": detail.record_key.rel_path,
-                        "page_id": detail.record_key.id,
-                        "title": detail.title,
-                        "read_required": true
-                    }));
-                } else {
-                    used += bytes;
-                    focused.push(entry);
-                }
+                    "read_required": true
+                }));
+            } else {
+                used += bytes;
+                focused.push(entry);
             }
-            Err(_) => {
-                omitted.push(json!({"rel_path": path, "unavailable": true}));
+        } else if let Ok(raw) = super::resolve_raw_ref(store, path) {
+            let has_imported = raw.frontmatter.origin == RawOrigin::Imported
+                || raw.frontmatter.authorship != Authorship::User;
+            let title = raw
+                .frontmatter
+                .title
+                .clone()
+                .or(raw.frontmatter.file_name.clone())
+                .unwrap_or_else(|| raw.record_key.id.clone());
+            let total_chars = raw.body.chars().count();
+            let entry = json!({
+                "kind": "raw",
+                "rel_path": raw.record_key.rel_path,
+                "raw_path": raw.record_key.rel_path,
+                "raw_id": raw.record_key.id,
+                "citation_url": raw_citation_url(&raw.record_key.id),
+                "title": title,
+                "file_name": raw.frontmatter.file_name,
+                "origin": raw.frontmatter.origin.as_str(),
+                "authorship": raw.frontmatter.authorship.as_str(),
+                "has_imported": has_imported,
+                "body": raw.body,
+                "read_start": 0,
+                "read_end": total_chars,
+                "total_chars": total_chars,
+                "raw_read_ok": true
+            });
+            let bytes = entry.to_string().len();
+            if used + bytes > FOCUS_BUDGET {
+                omitted.push(json!({
+                    "kind": "raw",
+                    "rel_path": raw.record_key.rel_path,
+                    "raw_id": raw.record_key.id,
+                    "title": title,
+                    "read_required": true
+                }));
+            } else {
+                used += bytes;
+                focused.push(entry);
             }
+        } else {
+            omitted.push(json!({"rel_path": path, "unavailable": true}));
         }
     }
     let collection = state::get_conversation(store, &execution.conversation_id)

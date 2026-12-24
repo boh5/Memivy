@@ -124,6 +124,13 @@ def session(args):
         return run_owned(args, env)
 
 
+def sync_dev_sidecars(root, binaries):
+    for name in ["memivy-mcp", "memivy-speech"]:
+        shutil.copy2(root / "src-tauri/binaries" / (name + "-aarch64-apple-darwin"), binaries / name)
+    # Remove any legacy embedding sidecar left over from earlier builds in the shared bundle.
+    (binaries / "memivy-embedding").unlink(missing_ok=True)
+
+
 def run(args):
     if not os.environ.get("MEMIVY_DEV_SESSION"):
         raise ValueError("Start native development with npm run dev:app or npm run qa:app.")
@@ -139,8 +146,7 @@ def run(args):
     resources = contents / "Resources"
     for folder in [binaries, resources]:
         folder.mkdir(parents=True, exist_ok=True)
-    for name in ["memivy-mcp", "memivy-speech"]:
-        shutil.copy2(ROOT / "src-tauri/binaries" / (name + "-aarch64-apple-darwin"), binaries / name)
+    sync_dev_sidecars(ROOT, binaries)
     shutil.copy2(executable, binaries / NAME)
     shutil.copy2(ROOT / "src-tauri/icons/memivy.icns", resources / "memivy.icns")
     for locale in ["en.lproj", "zh-Hans.lproj"]:

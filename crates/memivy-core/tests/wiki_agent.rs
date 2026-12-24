@@ -1854,3 +1854,97 @@ async fn icloud_evicted_citation_stays_available_and_lint_apply_is_idempotent() 
         "Both lint findings must persist Applied status after sequential applies"
     );
 }
+
+#[tokio::test]
+async fn discussion_focus_block_resolves_imported_raw_files_with_citation_and_authorship() {
+    let (_dir, store) = open_test_vault();
+    let imported = store
+        .import_files(&ImportFilesRequest {
+            request_id: Uuid::new_v4().to_string(),
+            files: vec![ImportFileItem {
+                file_name: "design-spec.md".into(),
+                text: "External draft: target latency under 40ms on Apple Silicon.".into(),
+            }],
+        })
+        .unwrap();
+    let raw_id = imported.items[0].raw_id.clone();
+    let raw_rel = imported.items[0].rel_path.clone();
+
+    let conv_id = Uuid::new_v4().to_string();
+    store
+        .state_db()
+        .create_conversation(&conv_id, "Organize import", None)
+        .unwrap();
+    let turn_id = Uuid::new_v4().to_string();
+    let attempt = Uuid::new_v4().to_string();
+    begin_turn(
+        &store,
+        &turn_id,
+        &attempt,
+        &conv_id,
+        "Summarize this imported file.",
+        std::slice::from_ref(&raw_rel),
+        None,
+    )
+    .unwrap();
+
+    let rid = raw_id.clone();
+    let (config, reqs, server) =
+        spawn_mock(Provider::OpenaiCompatible, 2, move |idx, _| match idx {
+            0 => openai_sse_text(&format!(
+                "The imported draft notes a 40ms target ([design-spec.md](memivy://raw/{rid}))."
+            )),
+            _ => openai_sse_text(r#"["Save as a wiki page"]"#),
+        });
+
+    run_discussion(
+        &store,
+        &config,
+        &turn_id,
+        &attempt,
+        "en",
+        DiscussionOptions::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    server.join();
+
+    // Verify Block 3 user payload included the full focused raw note (not `unavailable: true`).
+    let first_req = &reqs.lock().unwrap()[0];
+    let user_text = first_req["messages"][1]["content"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(user_text).unwrap();
+    let focused = payload["focus_context"]["focused_pages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(focused.len(), 1, "focused raw must appear in focused_pages");
+    assert_eq!(focused[0]["kind"], "raw");
+    assert_eq!(focused[0]["raw_id"], raw_id);
+    assert_eq!(focused[0]["rel_path"], raw_rel);
+    assert_eq!(focused[0]["citation_url"], format!("memivy://raw/{raw_id}"));
+    assert_eq!(focused[0]["origin"], "imported");
+    assert_eq!(focused[0]["authorship"], "imported_unknown");
+    assert_eq!(focused[0]["has_imported"], true);
+    assert_eq!(focused[0]["raw_read_ok"], true);
+    assert!(
+        focused[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("target latency under 40ms")
+    );
+    assert!(
+        payload["focus_context"]["omitted_pages"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "focused raw must not be marked unavailable"
+    );
+
+    // And the assistant's citation to the focused raw file is bound cleanly!
+    let msgs = conversation_messages_rich(&store, &conv_id).unwrap();
+    let assistant = msgs.iter().find(|m| m.role == "assistant").unwrap();
+    assert_eq!(assistant.citations.len(), 1);
+    assert_eq!(assistant.citations[0].kind, RecordKind::Raw);
+    assert_eq!(assistant.citations[0].target_id, raw_id);
+    assert!(assistant.citations[0].available);
+}

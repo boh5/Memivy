@@ -65,6 +65,7 @@ impl Workspace {
         *self.store.write().unwrap() = new_store.clone();
         self.queued_raws.lock().unwrap().clear();
         self.compiling_raws.lock().unwrap().clear();
+        emit_vault_reset_changes(&new_store);
         let watcher = start_vault_watcher(app.clone(), new_store);
         *self.watcher.lock().unwrap() = watcher;
     }
@@ -1152,6 +1153,7 @@ fn start_ingest_worker(app: tauri::AppHandle) {
             if active_ids.is_empty() {
                 continue;
             }
+            let _ = store.cache_db().emit_ui_change("inbox", "*", false);
             let _ = app.emit("resources-changed", ());
             let language = crate::i18n::language(&app);
             let _ = wiki_agent::run_ingest(&store, &config, &active_ids, None, &language).await;
@@ -1161,6 +1163,7 @@ fn start_ingest_worker(app: tauri::AppHandle) {
                     compiling.remove(id);
                 }
             }
+            let _ = store.cache_db().emit_ui_change("inbox", "*", false);
             let _ = app.emit("resources-changed", ());
         }
     });
@@ -1530,6 +1533,7 @@ async fn raw_compile(
             compiling.insert(id.clone());
         }
     }
+    let _ = store.cache_db().emit_ui_change("inbox", "*", false);
     let _ = app.emit("resources-changed", ());
 
     struct CompilingGuard {
@@ -1559,6 +1563,7 @@ async fn raw_compile(
         .await;
 
     drop(_guard);
+    let _ = store.cache_db().emit_ui_change("inbox", "*", false);
     let _ = app.emit("resources-changed", ());
 
     if outcome.compiled_count == 0
@@ -1648,52 +1653,62 @@ async fn raw_trash(
 // Lint Commands (New in Phase 3)
 // =============================================================================
 
-#[tauri::command]
-async fn lint_start(
+const LINT_ORIGIN_JSON: &str = r#"{"kind":"lint"}"#;
+
+fn emit_vault_reset_changes(store: &VaultStore) {
+    for domain in ["vault", "wiki", "inbox", "collection", "discussion"] {
+        let _ = store.cache_db().emit_ui_change(domain, "*", false);
+    }
+}
+
+fn is_lint_turn(execution: &TurnExecution) -> bool {
+    execution
+        .input_origin
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+        .is_some_and(|kind| kind == "lint")
+}
+
+fn launch_lint(
     app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, Workspace>,
+    state: &Workspace,
+    execution: TurnExecution,
     collection_id: Option<String>,
-    scope: Option<String>,
-) -> HostResult<UiTopic> {
-    let _update_work = crate::updates::work()?;
-    require_main(&window)?;
-    let config = read_model(&state)?;
-    let language = crate::i18n::language(&app);
-    let scoped_col = if scope.as_deref() == Some("collection") {
-        collection_id.filter(|s| !s.trim().is_empty())
-    } else {
-        None
-    };
-
-    let conv_id = uuid::Uuid::new_v4().to_string();
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    let attempt_id = uuid::Uuid::new_v4().to_string();
-    let title = if language == "zh-CN" {
-        "整理体检"
-    } else {
-        "Library checkup"
-    };
-    let prompt = if language == "zh-CN" {
-        "请对当前记忆库做一次整理体检，找出重复、矛盾、过长或过期的内容并给出可勾选的整理建议。"
-    } else {
-        "Please run a checkup on my memory library to find duplicates, contradictions, bloated pages, or stale notes and propose selectable updates."
-    };
-
+    tasks: &mut HashMap<String, (String, tokio::task::AbortHandle)>,
+) -> HostResult<()> {
+    if execution.state != "processing" || tasks.contains_key(&execution.turn_id) {
+        return Ok(());
+    }
     let store = state.store();
-    let topic = {
-        let conv = store
-            .state_db()
-            .create_conversation(&conv_id, title, scoped_col.as_deref())?;
-        wiki_agent::begin_turn(&store, &turn_id, &attempt_id, &conv_id, prompt, &[], None)?;
-        UiTopic::from(conv)
+    let config = validate_config(&state.config).and_then(|_| crate::models::read_llm(state));
+    let config = match config {
+        Ok(config) => config,
+        Err(error) => {
+            let code = if error.code == "model_required" {
+                "agent_model_required"
+            } else {
+                error.code
+            };
+            wiki_agent::stop_turn(
+                &store,
+                &execution.turn_id,
+                &execution.attempt_id,
+                "failed",
+                Some(code),
+            )?;
+            emit_discussion_ids(&app, &execution.conversation_id, &execution.turn_id);
+            let _ = app.emit("resources-changed", ());
+            return Ok(());
+        }
     };
 
+    let language = crate::i18n::language(&app);
     let update_work = crate::updates::work()?;
-    let mut tasks = state
-        .tasks
-        .lock()
-        .map_err(|_| HostError::new("discussion_unavailable"))?;
+    let turn_id = execution.turn_id.clone();
+    let attempt_id = execution.attempt_id.clone();
+    let conv_id = execution.conversation_id.clone();
+    let scoped_col = collection_id.filter(|s| !s.trim().is_empty());
 
     let task_turn_id = turn_id.clone();
     let task_attempt_id = attempt_id.clone();
@@ -1745,6 +1760,63 @@ async fn lint_start(
     });
 
     tasks.insert(turn_id, (attempt_id, task.abort_handle()));
+    Ok(())
+}
+
+#[tauri::command]
+async fn lint_start(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Workspace>,
+    collection_id: Option<String>,
+    scope: Option<String>,
+) -> HostResult<UiTopic> {
+    let _update_work = crate::updates::work()?;
+    require_main(&window)?;
+    let _ = read_model(&state)?;
+    let language = crate::i18n::language(&app);
+    let scoped_col = if scope.as_deref() == Some("collection") {
+        collection_id.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+
+    let conv_id = uuid::Uuid::new_v4().to_string();
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let attempt_id = uuid::Uuid::new_v4().to_string();
+    let title = if language == "zh-CN" {
+        "整理体检"
+    } else {
+        "Library checkup"
+    };
+    let prompt = if language == "zh-CN" {
+        "请对当前记忆库做一次整理体检，找出重复、矛盾、过长或过期的内容并给出可勾选的整理建议。"
+    } else {
+        "Please run a checkup on my memory library to find duplicates, contradictions, bloated pages, or stale notes and propose selectable updates."
+    };
+
+    let store = state.store();
+    let (topic, execution) = {
+        let conv = store
+            .state_db()
+            .create_conversation(&conv_id, title, scoped_col.as_deref())?;
+        let execution = wiki_agent::begin_turn(
+            &store,
+            &turn_id,
+            &attempt_id,
+            &conv_id,
+            prompt,
+            &[],
+            Some(LINT_ORIGIN_JSON),
+        )?;
+        (UiTopic::from(conv), execution)
+    };
+
+    let mut tasks = state
+        .tasks
+        .lock()
+        .map_err(|_| HostError::new("discussion_unavailable"))?;
+    launch_lint(app.clone(), &state, execution, scoped_col, &mut tasks)?;
     let _ = app.emit("resources-changed", ());
     Ok(topic)
 }
@@ -1803,8 +1875,55 @@ fn emit_discussion_ids(app: &tauri::AppHandle, topic_id: &str, turn_id: &str) {
     );
 }
 
+fn open_discussion_topic(
+    store: &VaultStore,
+    id: &str,
+    title: &str,
+    context: Vec<UiSource>,
+    collection_id: Option<&str>,
+) -> memivy_core::vault::Result<(UiTopic, bool)> {
+    let (topic, created) = match load_topic(store, id) {
+        Ok(existing) => (existing, false),
+        Err(VaultError::Unavailable) => {
+            let short: String = title.chars().take(60).collect();
+            let conv = store.state_db().create_conversation(
+                id,
+                if short.trim().is_empty() {
+                    "New discussion"
+                } else {
+                    &short
+                },
+                collection_id,
+            )?;
+            let _ = store
+                .cache_db()
+                .emit_ui_change("discussion", &conv.id, false);
+            (UiTopic::from(conv), true)
+        }
+        Err(e) => return Err(e),
+    };
+    let draft_key = format!("discussion:{id}");
+    if store.state_db().read_draft(&draft_key)?.is_none() {
+        let draft = UiDraft {
+            context_export: None,
+            destination: None,
+            key: draft_key.clone(),
+            request_id: id.to_owned(),
+            title: String::new(),
+            body: String::new(),
+            expected_version: None,
+            context: Some(context),
+            origin: None,
+        };
+        let payload = serde_json::to_string(&draft).map_err(|_| VaultError::Invalid)?;
+        store.state_db().save_draft(&draft_key, &payload)?;
+    }
+    Ok((topic, created))
+}
+
 #[tauri::command]
 async fn discussion_open(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Workspace>,
     id: String,
@@ -1815,42 +1934,14 @@ async fn discussion_open(
     let _update_work = crate::updates::work()?;
     require(&window)?;
     let store = state.store();
-    blocking(move || {
-        let topic = match load_topic(&store, &id) {
-            Ok(existing) => existing,
-            Err(VaultError::Unavailable) => {
-                let short: String = title.chars().take(60).collect();
-                UiTopic::from(store.state_db().create_conversation(
-                    &id,
-                    if short.trim().is_empty() {
-                        "New discussion"
-                    } else {
-                        &short
-                    },
-                    collection_id.as_deref(),
-                )?)
-            }
-            Err(e) => return Err(e),
-        };
-        let draft_key = format!("discussion:{id}");
-        if store.state_db().read_draft(&draft_key)?.is_none() {
-            let draft = UiDraft {
-                context_export: None,
-                destination: None,
-                key: draft_key.clone(),
-                request_id: id.clone(),
-                title: String::new(),
-                body: String::new(),
-                expected_version: None,
-                context: Some(context),
-                origin: None,
-            };
-            let payload = serde_json::to_string(&draft).map_err(|_| VaultError::Invalid)?;
-            store.state_db().save_draft(&draft_key, &payload)?;
-        }
-        Ok(topic)
+    let (topic, created) = blocking(move || {
+        open_discussion_topic(&store, &id, &title, context, collection_id.as_deref())
     })
-    .await
+    .await?;
+    if created {
+        let _ = app.emit("resources-changed", ());
+    }
+    Ok(topic)
 }
 
 #[tauri::command]
@@ -1865,6 +1956,16 @@ async fn discussion_topic(
     blocking(move || load_topic(&store, &id)).await
 }
 
+fn resolve_raw_by_ui_source(store: &VaultStore, src: &UiSource) -> Option<RawNoteDetail> {
+    src.rel_path
+        .as_deref()
+        .and_then(layout::raw_id_from_rel_path)
+        .and_then(|rid| store.read_raw(&rid).ok())
+        .or_else(|| store.read_raw(&src.id).ok())
+        .or_else(|| layout::raw_id_from_rel_path(&src.id).and_then(|rid| store.read_raw(&rid).ok()))
+        .or_else(|| find_raw_by_sha256(store, &src.id).ok().flatten())
+}
+
 fn resolve_focused_paths(store: &VaultStore, context: &[UiSource]) -> Vec<String> {
     let mut paths = Vec::new();
     for src in context {
@@ -1876,14 +1977,19 @@ fn resolve_focused_paths(store: &VaultStore, context: &[UiSource]) -> Vec<String
                 .or_else(|| store.read_wiki_by_id(&src.id).ok())
                 .or_else(|| store.read_wiki(&src.id).ok())
                 .map(|d| d.record_key.rel_path),
+            "raw" | "capture" => {
+                resolve_raw_by_ui_source(store, src).map(|d| d.record_key.rel_path)
+            }
             "version" => {
-                // `version` ID in Vault mode is either `content_sha256` or `page_id` or `rel_path`.
+                // `version` ID in Vault mode is a wiki `content_sha256`/`page_id`/`rel_path`,
+                // OR an imported `raw/` note's `content_sha256`/`raw_id` ("Organize with AI").
                 src.rel_path
                     .as_deref()
                     .and_then(|rp| store.read_wiki(rp).ok())
                     .or_else(|| store.read_wiki_by_id(&src.id).ok())
                     .or_else(|| find_wiki_by_sha256(store, &src.id).ok().flatten())
                     .map(|d| d.record_key.rel_path)
+                    .or_else(|| resolve_raw_by_ui_source(store, src).map(|d| d.record_key.rel_path))
             }
             _ => None,
         };
@@ -1909,6 +2015,31 @@ fn find_wiki_by_sha256(
         })?;
         if let Some(item) = page.items.iter().find(|item| item.content_sha256 == sha256) {
             return store.read_wiki(&item.record_key.rel_path).map(Some);
+        }
+        match page.next_offset {
+            Some(next) if next > offset => offset = next,
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn find_raw_by_sha256(
+    store: &VaultStore,
+    sha256: &str,
+) -> memivy_core::vault::Result<Option<RawNoteDetail>> {
+    let mut offset = 0usize;
+    loop {
+        let page = store.list_raw(&RawListQuery {
+            offset,
+            limit: 200,
+            ..Default::default()
+        })?;
+        for item in &page.items {
+            if let Ok(detail) = store.read_raw(&item.raw_id)
+                && detail.content_sha256 == sha256
+            {
+                return Ok(Some(detail));
+            }
         }
         match page.next_offset {
             Some(next) if next > offset => offset = next,
@@ -2201,13 +2332,23 @@ async fn discussion_retry(
     let attempt = uuid::Uuid::new_v4().to_string();
     let execution = wiki_agent::retry_turn(&store, &input_id, &attempt)?;
     let topic = load_topic(&store, &execution.conversation_id)?;
-    launch_discussion(
-        app.clone(),
-        &state,
-        execution,
-        window.label() == "capture",
-        &mut tasks,
-    )?;
+    if is_lint_turn(&execution) {
+        launch_lint(
+            app.clone(),
+            &state,
+            execution,
+            topic.collection_id.clone(),
+            &mut tasks,
+        )?;
+    } else {
+        launch_discussion(
+            app.clone(),
+            &state,
+            execution,
+            window.label() == "capture",
+            &mut tasks,
+        )?;
+    }
     let _ = app.emit("resources-changed", ());
     Ok(topic)
 }
@@ -2299,26 +2440,18 @@ async fn discussion_messages(
     .await
 }
 
-#[tauri::command]
-async fn discussion_source(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, Workspace>,
+fn resolve_discussion_source(
+    store: &VaultStore,
     source: UiSource,
-    message_id: Option<String>,
-) -> HostResult<UiSourceEvidence> {
-    let _update_work = crate::updates::work()?;
-    require(&window)?;
-    let store = state.store();
-    blocking(move || {
-        let core_kind = match source.kind.as_str() {
-            "raw" | "capture" => RecordKind::Raw,
-            "wiki" | "version" => RecordKind::Wiki,
-            _ => return Err(VaultError::Invalid),
-        };
-        if let Some(mid) = message_id.as_deref()
-            && let Ok(ev) =
-                wiki_agent::resolve_citation_evidence(&store, mid, core_kind, &source.id)
-        {
+    message_id: Option<&str>,
+) -> memivy_core::vault::Result<UiSourceEvidence> {
+    let core_kind = match source.kind.as_str() {
+        "raw" | "capture" => RecordKind::Raw,
+        "wiki" | "version" => RecordKind::Wiki,
+        _ => return Err(VaultError::Invalid),
+    };
+    if let Some(mid) = message_id {
+        if let Ok(ev) = wiki_agent::resolve_citation_evidence(store, mid, core_kind, &source.id) {
             return Ok(UiSourceEvidence {
                 source: UiSource {
                     kind: match ev.kind {
@@ -2337,17 +2470,59 @@ async fn discussion_source(
                 start: ev.start,
             });
         }
-        match core_kind {
-            RecordKind::Wiki => {
-                let detail = source
-                    .rel_path
-                    .as_deref()
-                    .and_then(|rp| store.read_wiki(rp).ok())
-                    .or_else(|| store.read_wiki_by_id(&source.id).ok())
-                    .or_else(|| find_wiki_by_sha256(&store, &source.id).ok().flatten())
-                    .or_else(|| store.read_wiki(&source.id).ok())
-                    .ok_or(VaultError::Unavailable)?;
-                Ok(UiSourceEvidence {
+        if source.kind == "version"
+            && let Ok(ev) =
+                wiki_agent::resolve_citation_evidence(store, mid, RecordKind::Raw, &source.id)
+        {
+            return Ok(UiSourceEvidence {
+                source: UiSource {
+                    kind: "raw".into(),
+                    id: ev.target_id,
+                    rel_path: Some(ev.rel_path),
+                },
+                title: ev.title,
+                text: ev.text,
+                truncated: ev.truncated,
+                recorded_at: ev.recorded_at,
+                current: ev.current,
+                edited_since_cited: ev.edited_since_cited,
+                start: ev.start,
+            });
+        }
+    }
+    let raw_to_evidence = |detail: RawNoteDetail, kind: String, id: String| {
+        let title = detail
+            .frontmatter
+            .title
+            .clone()
+            .or(detail.frontmatter.file_name.clone())
+            .unwrap_or_else(|| detail.record_key.id.clone());
+        UiSourceEvidence {
+            source: UiSource {
+                kind,
+                id,
+                rel_path: Some(detail.record_key.rel_path),
+            },
+            title,
+            text: detail.body,
+            truncated: false,
+            recorded_at: detail.created_at,
+            current: true,
+            edited_since_cited: false,
+            start: 0,
+        }
+    };
+    match core_kind {
+        RecordKind::Wiki => {
+            if let Some(detail) = source
+                .rel_path
+                .as_deref()
+                .and_then(|rp| store.read_wiki(rp).ok())
+                .or_else(|| store.read_wiki_by_id(&source.id).ok())
+                .or_else(|| find_wiki_by_sha256(store, &source.id).ok().flatten())
+                .or_else(|| store.read_wiki(&source.id).ok())
+            {
+                return Ok(UiSourceEvidence {
                     source: UiSource {
                         kind: source.kind,
                         id: source.id,
@@ -2360,39 +2535,121 @@ async fn discussion_source(
                     current: true,
                     edited_since_cited: false,
                     start: 0,
-                })
+                });
             }
-            RecordKind::Raw => {
-                let detail = store.read_raw(&source.id).or_else(|_| {
-                    let rel = source.rel_path.as_deref().unwrap_or(&source.id);
-                    let raw_id =
-                        layout::raw_id_from_rel_path(rel).ok_or(VaultError::Unavailable)?;
-                    store.read_raw(&raw_id)
-                })?;
-                let title = detail
-                    .frontmatter
-                    .title
-                    .clone()
-                    .or(detail.frontmatter.file_name.clone())
-                    .unwrap_or_else(|| detail.record_key.id.clone());
-                Ok(UiSourceEvidence {
-                    source: UiSource {
-                        kind: "raw".into(),
-                        id: detail.record_key.id,
-                        rel_path: Some(detail.record_key.rel_path),
-                    },
-                    title,
-                    text: detail.body,
-                    truncated: false,
-                    recorded_at: detail.created_at,
-                    current: true,
-                    edited_since_cited: false,
-                    start: 0,
-                })
+            // Imported raw files opened via "Organize with AI" pass `{ kind: "version", id: sha256 }`.
+            if source.kind == "version"
+                && let Some(raw) = resolve_raw_by_ui_source(store, &source)
+            {
+                return Ok(raw_to_evidence(raw, source.kind, source.id));
             }
+            Err(VaultError::Unavailable)
         }
-    })
-    .await
+        RecordKind::Raw => {
+            let detail = resolve_raw_by_ui_source(store, &source).ok_or(VaultError::Unavailable)?;
+            let id = detail.record_key.id.clone();
+            Ok(raw_to_evidence(detail, "raw".into(), id))
+        }
+    }
+}
+
+#[tauri::command]
+async fn discussion_source(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Workspace>,
+    source: UiSource,
+    message_id: Option<String>,
+) -> HostResult<UiSourceEvidence> {
+    let _update_work = crate::updates::work()?;
+    require(&window)?;
+    let store = state.store();
+    blocking(move || resolve_discussion_source(&store, source, message_id.as_deref())).await
+}
+
+fn persist_discussion_save_text(
+    store: &VaultStore,
+    id: String,
+    input_id: String,
+    text: String,
+    title: String,
+    destination: UiDestination,
+) -> memivy_core::vault::Result<UiReceipt> {
+    if text.trim().is_empty() || title.trim().is_empty() {
+        return Err(VaultError::Invalid);
+    }
+    // Pre-validate Existing target CAS & active draft BEFORE archiving an immutable `raw/` note,
+    // so a stale version or open editor draft never leaves an orphaned pending raw file on disk.
+    let existing_target = match &destination {
+        UiDestination::New => None,
+        UiDestination::Existing {
+            memory_id,
+            expected_version,
+        } => {
+            let target = store
+                .read_wiki_by_id(memory_id)
+                .or_else(|_| store.read_wiki(memory_id))?;
+            if target.content_sha256 != *expected_version {
+                return Err(VaultError::Conflict);
+            }
+            if store.state_db().has_conflicting_draft(
+                &target.record_key.rel_path,
+                Some(&target.record_key.id),
+                None,
+            )? {
+                return Err(VaultError::Conflict);
+            }
+            Some((target.record_key.rel_path, expected_version.clone()))
+        }
+    };
+
+    // Archive saved text to `raw/` first for immutable provenance.
+    let cap = store.capture_raw(&CaptureRawRequest {
+        request_id: Some(id.clone()),
+        text: text.clone(),
+        origin: RawOrigin::Discussion,
+        source_app: "Memivy".into(),
+        authorship: Authorship::User,
+        project: None,
+        session_uri: Some(format!("memivy://discussion/turn/{input_id}")),
+        file_name: None,
+        title: Some(title.clone()),
+        context: None,
+    })?;
+    let op = match existing_target {
+        None => WikiMutationOp::Create {
+            slug_hint: None,
+            title: title.clone(),
+            summary: String::new(),
+            collections: Vec::new(),
+            pinned: false,
+            sources: vec![cap.rel_path.clone()],
+            body: text,
+        },
+        Some((rel_path, expected_sha256)) => WikiMutationOp::Append {
+            rel_path,
+            expected_sha256,
+            append_markdown: text,
+            new_summary: None,
+            add_sources: vec![cap.rel_path.clone()],
+        },
+    };
+    let rec = store.apply_ops(&CommitOpsRequest {
+        request_id: id,
+        batch_id: None,
+        turn_id: Some(input_id.clone()),
+        actor: OpActor::User,
+        action: OpAction::Discussion,
+        summary: format!("Saved '{title}'"),
+        raw_ids: vec![cap.raw_id],
+        consume_draft_key: None,
+        ops: vec![op],
+    })?;
+    if let Ok(exec) = wiki_agent::turn_execution(store, &input_id) {
+        let _ = store
+            .cache_db()
+            .emit_ui_change("discussion", &exec.conversation_id, false);
+    }
+    Ok(map_op_receipt(store, &rec))
 }
 
 #[tauri::command]
@@ -2411,57 +2668,7 @@ async fn discussion_save_text(
     require(&window)?;
     let store = state.store();
     let receipt = blocking(move || {
-        // Archive saved text to `raw/` first for immutable provenance.
-        let cap = store.capture_raw(&CaptureRawRequest {
-            request_id: Some(id.clone()),
-            text: text.clone(),
-            origin: RawOrigin::Discussion,
-            source_app: "Memivy".into(),
-            authorship: Authorship::User,
-            project: None,
-            session_uri: Some(format!("memivy://discussion/turn/{input_id}")),
-            file_name: None,
-            title: Some(title.clone()),
-            context: None,
-        })?;
-        let op = match destination {
-            UiDestination::New => WikiMutationOp::Create {
-                slug_hint: None,
-                title: title.clone(),
-                summary: String::new(),
-                collections: Vec::new(),
-                pinned: false,
-                sources: vec![cap.rel_path.clone()],
-                body: text,
-            },
-            UiDestination::Existing {
-                memory_id,
-                expected_version,
-            } => {
-                let target = store
-                    .read_wiki_by_id(&memory_id)
-                    .or_else(|_| store.read_wiki(&memory_id))?;
-                WikiMutationOp::Append {
-                    rel_path: target.record_key.rel_path,
-                    expected_sha256: expected_version,
-                    append_markdown: text,
-                    new_summary: None,
-                    add_sources: vec![cap.rel_path.clone()],
-                }
-            }
-        };
-        let rec = store.apply_ops(&CommitOpsRequest {
-            request_id: id,
-            batch_id: None,
-            turn_id: Some(input_id),
-            actor: OpActor::User,
-            action: OpAction::Discussion,
-            summary: format!("Saved '{title}'"),
-            raw_ids: vec![cap.raw_id],
-            consume_draft_key: None,
-            ops: vec![op],
-        })?;
-        Ok(map_op_receipt(&store, &rec))
+        persist_discussion_save_text(&store, id, input_id, text, title, destination)
     })
     .await?;
     let _ = app.emit("resources-changed", ());
@@ -2499,6 +2706,85 @@ async fn discussion_changes(
     .await
 }
 
+fn emit_undo_discussion_change(store: &VaultStore, op: &OpReceipt) -> Option<(String, String)> {
+    let tid = op.turn_id.as_deref()?;
+    if let Ok(exec) = wiki_agent::turn_execution(store, tid) {
+        let _ = store
+            .cache_db()
+            .emit_ui_change("discussion", &exec.conversation_id, false);
+        Some((exec.conversation_id, tid.to_owned()))
+    } else {
+        let _ = store.cache_db().emit_ui_change("discussion", "*", false);
+        None
+    }
+}
+
+fn perform_discussion_undo(
+    store: &VaultStore,
+    input_id: &str,
+) -> memivy_core::vault::Result<(UiAgentUndoResult, Vec<(String, String)>)> {
+    let turn_ops = store.turn_receipts(input_id)?;
+    let ops: Vec<OpReceipt> = if !turn_ops.is_empty() {
+        turn_ops
+    } else if let Some(single) = store.op_receipt(input_id)? {
+        vec![single]
+    } else if let Some((by_req, _)) = store.state_db().read_op_by_request_id(input_id)? {
+        vec![by_req]
+    } else {
+        return Err(VaultError::Unavailable);
+    };
+    let applied: Vec<OpReceipt> = ops
+        .into_iter()
+        .filter(|o| o.status == OpStatus::Applied)
+        .collect();
+    if applied.is_empty() {
+        return Ok((
+            UiAgentUndoResult {
+                receipt: None,
+                conflicts: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+    let mut last_receipt = None;
+    let mut all_conflicts = Vec::new();
+    let mut touched_turns: Vec<(String, String)> = Vec::new();
+    let mut any_undone = false;
+    for op in applied.into_iter().rev() {
+        let res = store.undo_op(&op.op_id)?;
+        if !res.conflicts.is_empty() {
+            all_conflicts.extend(res.conflicts.into_iter().map(map_undo_conflict));
+            break;
+        }
+        any_undone = true;
+        if let Some(pair) = emit_undo_discussion_change(store, &op)
+            && !touched_turns.contains(&pair)
+        {
+            touched_turns.push(pair);
+        }
+        if let Some(rec) = res.receipt {
+            last_receipt = Some(map_op_receipt(store, &rec));
+        }
+    }
+    if any_undone && touched_turns.is_empty() {
+        if let Ok(exec) = wiki_agent::turn_execution(store, input_id) {
+            let _ = store
+                .cache_db()
+                .emit_ui_change("discussion", &exec.conversation_id, false);
+            touched_turns.push((exec.conversation_id, exec.turn_id));
+        } else {
+            let _ = store.cache_db().emit_ui_change("discussion", "*", false);
+        }
+    }
+    Ok((
+        UiAgentUndoResult {
+            receipt: last_receipt,
+            conflicts: all_conflicts,
+        },
+        touched_turns,
+    ))
+}
+
 #[tauri::command]
 async fn discussion_undo(
     app: tauri::AppHandle,
@@ -2511,45 +2797,11 @@ async fn discussion_undo(
     require(&window)?;
     let _ = request_id;
     let store = state.store();
-    let result = blocking(move || {
-        let turn_ops = store.turn_receipts(&input_id)?;
-        let ops: Vec<OpReceipt> = if !turn_ops.is_empty() {
-            turn_ops
-        } else if let Some(single) = store.op_receipt(&input_id)? {
-            vec![single]
-        } else if let Some((by_req, _)) = store.state_db().read_op_by_request_id(&input_id)? {
-            vec![by_req]
-        } else {
-            return Err(VaultError::Unavailable);
-        };
-        let applied: Vec<OpReceipt> = ops
-            .into_iter()
-            .filter(|o| o.status == OpStatus::Applied)
-            .collect();
-        if applied.is_empty() {
-            return Ok(UiAgentUndoResult {
-                receipt: None,
-                conflicts: Vec::new(),
-            });
-        }
-        let mut last_receipt = None;
-        let mut all_conflicts = Vec::new();
-        for op in applied.into_iter().rev() {
-            let res = store.undo_op(&op.op_id)?;
-            if !res.conflicts.is_empty() {
-                all_conflicts.extend(res.conflicts.into_iter().map(map_undo_conflict));
-                break;
-            }
-            if let Some(rec) = res.receipt {
-                last_receipt = Some(map_op_receipt(&store, &rec));
-            }
-        }
-        Ok(UiAgentUndoResult {
-            receipt: last_receipt,
-            conflicts: all_conflicts,
-        })
-    })
-    .await?;
+    let (result, touched_turns) =
+        blocking(move || perform_discussion_undo(&store, &input_id)).await?;
+    for (conv_id, turn_id) in touched_turns {
+        emit_discussion_ids(&app, &conv_id, &turn_id);
+    }
     let _ = app.emit("resources-changed", ());
     Ok(result)
 }
@@ -3561,7 +3813,7 @@ async fn library_action(
     let _update_work = crate::updates::work()?;
     require(&window)?;
     let store = state.store();
-    let result = blocking(move || {
+    let (result, undone_turn) = blocking(move || {
         match action {
             Action::Trash { key, expected } => {
                 if key.kind == "raw" {
@@ -3570,7 +3822,7 @@ async fn library_action(
                     let rel = resolve_wiki_rel_path_by_ui_key(&store, &key)?;
                     store.trash_wiki(&rel, expected.as_deref())?;
                 }
-                return Ok(Some(LibraryActionResult::Trash { revision: 1 }));
+                return Ok((Some(LibraryActionResult::Trash { revision: 1 }), None));
             }
             Action::Restore { key, revision: _ } => {
                 let item = find_trash_item(&store, &key)?;
@@ -3613,9 +3865,12 @@ async fn library_action(
                     &raw.body,
                     None,
                 )?;
-                return Ok(Some(LibraryActionResult::Receipt(Box::new(
-                    map_op_receipt(&store, &rec),
-                ))));
+                return Ok((
+                    Some(LibraryActionResult::Receipt(Box::new(map_op_receipt(
+                        &store, &rec,
+                    )))),
+                    None,
+                ));
             }
             Action::RestoreVersion {
                 request_id,
@@ -3647,9 +3902,12 @@ async fn library_action(
                     &parsed.body,
                     None,
                 )?;
-                return Ok(Some(LibraryActionResult::Receipt(Box::new(
-                    map_op_receipt(&store, &rec),
-                ))));
+                return Ok((
+                    Some(LibraryActionResult::Receipt(Box::new(map_op_receipt(
+                        &store, &rec,
+                    )))),
+                    None,
+                ));
             }
             Action::Undo {
                 request_id,
@@ -3668,16 +3926,24 @@ async fn library_action(
                 if !undo.conflicts.is_empty() {
                     return Err(VaultError::Conflict);
                 }
+                let undone_turn = emit_undo_discussion_change(&store, &op);
                 if let Some(rec) = undo.receipt {
-                    return Ok(Some(LibraryActionResult::Receipt(Box::new(
-                        map_op_receipt(&store, &rec),
-                    ))));
+                    return Ok((
+                        Some(LibraryActionResult::Receipt(Box::new(map_op_receipt(
+                            &store, &rec,
+                        )))),
+                        undone_turn,
+                    ));
                 }
+                return Ok((None, undone_turn));
             }
         }
-        Ok(None)
+        Ok((None, None))
     })
     .await?;
+    if let Some((conv_id, turn_id)) = undone_turn {
+        emit_discussion_ids(&app, &conv_id, &turn_id);
+    }
     let _ = app.emit("resources-changed", ());
     Ok(result)
 }
@@ -4169,5 +4435,255 @@ mod discussion_input_tests {
             ),
             Err(VaultError::RequestConflict)
         ));
+    }
+
+    #[test]
+    fn lint_turn_retry_preserves_lint_routing_and_collection_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let vault_dir = dir.path().join("vault");
+        let store = VaultStore::open(&app_dir, Some(&vault_dir), true).unwrap();
+
+        let conv_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let attempt1 = uuid::Uuid::new_v4().to_string();
+        store
+            .state_db()
+            .create_conversation(&conv_id, "Library checkup", Some("work"))
+            .unwrap();
+        let first = wiki_agent::begin_turn(
+            &store,
+            &turn_id,
+            &attempt1,
+            &conv_id,
+            "Run checkup",
+            &[],
+            Some(LINT_ORIGIN_JSON),
+        )
+        .unwrap();
+        assert!(is_lint_turn(&first));
+
+        wiki_agent::stop_turn(&store, &turn_id, &attempt1, "failed", Some("network")).unwrap();
+        let attempt2 = uuid::Uuid::new_v4().to_string();
+        let retried = wiki_agent::retry_turn(&store, &turn_id, &attempt2).unwrap();
+        let topic = load_topic(&store, &retried.conversation_id).unwrap();
+        assert!(is_lint_turn(&retried));
+        assert_eq!(topic.collection_id.as_deref(), Some("work"));
+
+        // Normal discussion turns are never mistaken for lint turns.
+        let disc_id = uuid::Uuid::new_v4().to_string();
+        let (_, disc) = persist_discussion_input(
+            &store,
+            &disc_id,
+            &disc_id,
+            "Normal question",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!is_lint_turn(&disc));
+    }
+
+    #[test]
+    fn imported_raw_version_context_resolves_focus_and_discussion_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let vault_dir = dir.path().join("vault");
+        let store = VaultStore::open(&app_dir, Some(&vault_dir), true).unwrap();
+
+        let imported = store
+            .import_files(&memivy_core::vault::ImportFilesRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                files: vec![memivy_core::vault::ImportFileItem {
+                    file_name: "notes.md".into(),
+                    text: "Imported meeting notes with action items.".into(),
+                }],
+            })
+            .unwrap();
+        let raw_id = &imported.items[0].raw_id;
+        let raw = store.read_raw(raw_id).unwrap();
+
+        // ImportMemories "Organize with AI" passes `{ kind: "version", id: raw.content_sha256 }`.
+        let focus_source = UiSource {
+            kind: "version".into(),
+            id: raw.content_sha256.clone(),
+            rel_path: None,
+        };
+        let focused = resolve_focused_paths(&store, std::slice::from_ref(&focus_source));
+        assert_eq!(focused, vec![raw.record_key.rel_path.clone()]);
+
+        let evidence = resolve_discussion_source(&store, focus_source, None).unwrap();
+        assert_eq!(
+            evidence.source.rel_path.as_deref(),
+            Some(raw.record_key.rel_path.as_str())
+        );
+        assert_eq!(evidence.title, "notes.md");
+        assert!(evidence.text.contains("Imported meeting notes"));
+    }
+
+    #[test]
+    fn discussion_open_undo_and_vault_swap_emit_ui_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let vault_dir = dir.path().join("vault");
+        let store = VaultStore::open(&app_dir, Some(&vault_dir), true).unwrap();
+
+        // 1. discussion_open emits a `"discussion"` change so library_topics refreshes immediately.
+        let cursor0 = store.library_changes(None).unwrap().cursor;
+        let conv_id = uuid::Uuid::new_v4().to_string();
+        let (topic, created) =
+            open_discussion_topic(&store, &conv_id, "Fresh topic", vec![], None).unwrap();
+        assert!(created);
+        assert_eq!(topic.id, conv_id);
+        let delta1 = store.library_changes(Some(&cursor0)).unwrap();
+        assert!(
+            delta1
+                .changes
+                .iter()
+                .any(|c| c.domain == "discussion" && c.entity == conv_id)
+        );
+
+        // 2. Undoing a turn's op emits `"discussion"` ui_change so Discussion messages invalidate.
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        wiki_agent::begin_turn(
+            &store,
+            &turn_id,
+            &attempt_id,
+            &conv_id,
+            "Save fact",
+            &[],
+            None,
+        )
+        .unwrap();
+        let rec = store
+            .apply_ops(&CommitOpsRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                batch_id: None,
+                turn_id: Some(turn_id.clone()),
+                actor: OpActor::Ai,
+                action: OpAction::Discussion,
+                summary: "Saved fact".into(),
+                raw_ids: Vec::new(),
+                consume_draft_key: None,
+                ops: vec![WikiMutationOp::Create {
+                    slug_hint: Some("undo-signal".into()),
+                    title: "Undo Signal".into(),
+                    summary: "Verify undo emits discussion change".into(),
+                    collections: Vec::new(),
+                    pinned: false,
+                    sources: Vec::new(),
+                    body: "Body".into(),
+                }],
+            })
+            .unwrap();
+        let _ = rec;
+        let cursor1 = store.library_changes(None).unwrap().cursor;
+        let (undo_res, touched) = perform_discussion_undo(&store, &turn_id).unwrap();
+        assert!(undo_res.conflicts.is_empty());
+        assert!(undo_res.receipt.is_some());
+        assert_eq!(touched, vec![(conv_id.clone(), turn_id)]);
+        let delta2 = store.library_changes(Some(&cursor1)).unwrap();
+        assert!(
+            delta2
+                .changes
+                .iter()
+                .any(|c| c.domain == "discussion" && c.entity == conv_id)
+        );
+
+        // 3. Vault reset helper emits all core domains so swap_store invalidates every view.
+        let cursor2 = store.library_changes(None).unwrap().cursor;
+        emit_vault_reset_changes(&store);
+        let delta3 = store.library_changes(Some(&cursor2)).unwrap();
+        let domains: HashSet<String> = delta3.changes.into_iter().map(|c| c.domain).collect();
+        for expected in ["vault", "wiki", "inbox", "collection", "discussion"] {
+            assert!(domains.contains(expected), "missing domain {expected}");
+        }
+    }
+
+    #[test]
+    fn discussion_save_text_existing_conflict_or_draft_leaves_zero_orphan_raws() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let vault_dir = dir.path().join("vault");
+        let store = VaultStore::open(&app_dir, Some(&vault_dir), true).unwrap();
+
+        let created = store
+            .apply_ops(&CommitOpsRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                batch_id: None,
+                turn_id: None,
+                actor: OpActor::User,
+                action: OpAction::Edit,
+                summary: "Seed target".into(),
+                raw_ids: Vec::new(),
+                consume_draft_key: None,
+                ops: vec![WikiMutationOp::Create {
+                    slug_hint: Some("target-note".into()),
+                    title: "Target Note".into(),
+                    summary: "Initial".into(),
+                    collections: Vec::new(),
+                    pinned: false,
+                    sources: Vec::new(),
+                    body: "Original content".into(),
+                }],
+            })
+            .unwrap();
+        let page = store.read_wiki(&created.touched_paths[0]).unwrap();
+
+        // 1. Stale expected_version must fail with Conflict and write ZERO raw files.
+        let err_stale = persist_discussion_save_text(
+            &store,
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            "Appended conclusion".into(),
+            "Target Note".into(),
+            UiDestination::Existing {
+                memory_id: page.record_key.id.clone(),
+                expected_version: "stale-sha256".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_stale, VaultError::Conflict);
+        assert_eq!(store.list_raw(&RawListQuery::default()).unwrap().total, 0);
+
+        // 2. Active editor draft on target page must fail with Conflict and write ZERO raw files.
+        let draft_key = format!("wiki:{}", page.record_key.rel_path);
+        store
+            .state_db()
+            .save_draft(&draft_key, r#"{"body":"unsaved"}"#)
+            .unwrap();
+        let err_draft = persist_discussion_save_text(
+            &store,
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            "Appended conclusion".into(),
+            "Target Note".into(),
+            UiDestination::Existing {
+                memory_id: page.record_key.id.clone(),
+                expected_version: page.content_sha256.clone(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_draft, VaultError::Conflict);
+        assert_eq!(store.list_raw(&RawListQuery::default()).unwrap().total, 0);
+
+        // 3. Clearing draft lets save succeed cleanly and archives 1 raw source.
+        store.state_db().clear_draft(&draft_key).unwrap();
+        let ok = persist_discussion_save_text(
+            &store,
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            "Appended conclusion".into(),
+            "Target Note".into(),
+            UiDestination::Existing {
+                memory_id: page.record_key.id.clone(),
+                expected_version: page.content_sha256,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.status, "applied");
+        assert_eq!(store.list_raw(&RawListQuery::default()).unwrap().total, 1);
     }
 }

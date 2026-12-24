@@ -123,6 +123,22 @@ class ProcessOwnershipTests(unittest.TestCase):
             self.assertEqual(runtime.run_owned([sys.executable, "-c", parent], os.environ.copy()), 0)
             self.assertFalse(runtime.group_running(int(group_file.read_text())))
 
+    def test_sync_dev_sidecars_removes_stale_embedding_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staged = root / "src-tauri/binaries"
+            staged.mkdir(parents=True)
+            for name in ("memivy-mcp", "memivy-speech"):
+                (staged / f"{name}-aarch64-apple-darwin").write_text(f"FRESH {name}")
+            bundle_bin = root / "Memivy Dev.app/Contents/MacOS"
+            bundle_bin.mkdir(parents=True)
+            stale = bundle_bin / "memivy-embedding"
+            stale.write_text("STALE EMBEDDING")
+            runtime.sync_dev_sidecars(root, bundle_bin)
+            self.assertFalse(stale.exists())
+            self.assertEqual((bundle_bin / "memivy-mcp").read_text(), "FRESH memivy-mcp")
+            self.assertEqual((bundle_bin / "memivy-speech").read_text(), "FRESH memivy-speech")
+
 
 if __name__ == "__main__":
     unittest.main()

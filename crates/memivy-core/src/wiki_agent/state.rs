@@ -37,6 +37,8 @@ pub struct TurnExecution {
     pub state: String,
     pub progress: Option<String>,
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_origin: Option<String>,
     pub protocol: Vec<Value>,
     pub focused_paths: Vec<String>,
     pub follow_ups: Vec<String>,
@@ -359,11 +361,20 @@ pub fn turn_execution(store: &VaultStore, turn_id: &str) -> Result<TurnExecution
         active_attempt,
         protocol_json,
         focused_json,
+        input_origin,
         follow_ups_json,
         progress,
-    ): (String, Option<String>, String, String, String, Option<String>) = db
+    ): (
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    ) = db
         .query_row(
-            "SELECT conversation_id, active_attempt, protocol_messages, focused_paths, follow_ups, progress
+            "SELECT conversation_id, active_attempt, protocol_messages, focused_paths, input_origin, follow_ups, progress
              FROM turns WHERE id=?1",
             [turn_id],
             |r| {
@@ -374,6 +385,7 @@ pub fn turn_execution(store: &VaultStore, turn_id: &str) -> Result<TurnExecution
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
@@ -422,6 +434,7 @@ pub fn turn_execution(store: &VaultStore, turn_id: &str) -> Result<TurnExecution
         state,
         progress,
         error_code,
+        input_origin,
         protocol: serde_json::from_str(&protocol_json).map_err(|_| VaultError::Integrity)?,
         focused_paths: serde_json::from_str(&focused_json).map_err(|_| VaultError::Integrity)?,
         follow_ups: serde_json::from_str(&follow_ups_json).map_err(|_| VaultError::Integrity)?,
