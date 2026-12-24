@@ -7,3 +7,5 @@ pub mod model_cache;
 pub mod models;
 pub mod speech;
 pub mod vault;
+pub mod vault_mcp;
+pub mod wiki_agent;
