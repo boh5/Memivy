@@ -963,6 +963,7 @@ pub struct SyncSummary {
     pub removed: usize,
     pub dataless_skipped: usize,
     pub wiki_metadata_changed: bool,
+    pub changed_meta: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

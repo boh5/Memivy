@@ -275,21 +275,49 @@ pub fn commit_2pc(
     }
 
     // 4. Apply all file system transitions atomically (`temp -> fsync -> rename`).
-    for file in &plan.files {
-        let abs = safe_vault_join(vault_root, &file.rel_path)?;
-        match &file.after_bytes {
-            Some(bytes) => {
-                write_atomic(&abs, bytes, None)?;
+    // If ANY write/remove fails mid-commit, roll back already-written files and clear `pending_ops`
+    // immediately so the running process never leaks partial disk state or a stuck journal row!
+    let mut applied_indices: Vec<usize> = Vec::with_capacity(plan.files.len());
+    for (idx, file) in plan.files.iter().enumerate() {
+        let step_result: Result<()> = (|| {
+            let abs = safe_vault_join(vault_root, &file.rel_path)?;
+            match &file.after_bytes {
+                Some(bytes) => {
+                    write_atomic(&abs, bytes, None)?;
+                }
+                None => match fs::remove_file(&abs) {
+                    Ok(()) => {
+                        if let Some(parent) = abs.parent() {
+                            let _ = crate::fs_util::sync_dir(parent);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
             }
-            None => match fs::remove_file(&abs) {
-                Ok(()) => {
-                    if let Some(parent) = abs.parent() {
-                        let _ = crate::fs_util::sync_dir(parent);
+            Ok(())
+        })();
+        match step_result {
+            Ok(()) => applied_indices.push(idx),
+            Err(err) => {
+                for prev_idx in applied_indices.into_iter().rev() {
+                    let prev = &plan.files[prev_idx];
+                    if let Ok(abs) = safe_vault_join(vault_root, &prev.rel_path) {
+                        match &prev.before_bytes {
+                            Some(orig) => {
+                                let _ = write_atomic(&abs, orig, None);
+                            }
+                            None => {
+                                let _ = fs::remove_file(&abs);
+                            }
+                        }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            },
+                if let Ok(db) = state_db.connect() {
+                    let _ = db.execute("DELETE FROM pending_ops WHERE op_id=?1", [&pending.op_id]);
+                }
+                return Err(err);
+            }
         }
     }
 
@@ -306,14 +334,22 @@ pub fn finalize_pending_op(state_db: &StateDb, pending: &PendingOp) -> Result<Op
         .filter(|c| !c.internal_meta)
         .map(|c| c.rel_path.clone())
         .collect();
+    let trash_artifacts: Vec<String> = pending
+        .changes
+        .iter()
+        .filter(|c| c.internal_meta && c.after_exists && c.rel_path.starts_with(".trash/"))
+        .map(|c| c.rel_path.clone())
+        .collect();
     let raw_ids_json = serde_json::to_string(&pending.raw_ids).map_err(|_| VaultError::Invalid)?;
     let touched_json = serde_json::to_string(&touched_paths).map_err(|_| VaultError::Invalid)?;
+    let trash_artifacts_json =
+        serde_json::to_string(&trash_artifacts).map_err(|_| VaultError::Invalid)?;
 
     let mut db = state_db.connect()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT OR IGNORE INTO ops(op_id, request_id, fingerprint, batch_id, turn_id, actor, action, status, summary, raw_ids_json, touched_paths_json, created_at, undone_by_op_id)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'applied', ?8, ?9, ?10, ?11, NULL)",
+        "INSERT OR IGNORE INTO ops(op_id, request_id, fingerprint, batch_id, turn_id, actor, action, status, summary, raw_ids_json, touched_paths_json, trash_artifacts_json, created_at, undone_by_op_id)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'applied', ?8, ?9, ?10, ?11, ?12, NULL)",
         params![
             pending.op_id,
             pending.request_id,
@@ -325,6 +361,7 @@ pub fn finalize_pending_op(state_db: &StateDb, pending: &PendingOp) -> Result<Op
             pending.summary,
             raw_ids_json,
             touched_json,
+            trash_artifacts_json,
             pending.created_at
         ],
     )?;
@@ -660,14 +697,21 @@ fn extract_body_from_blob(bytes: &[u8]) -> String {
 
 /// Execute atomic all-or-nothing 1-click Undo for `op_id` under an already-held `write.lock`.
 /// Checks ALL 6 `UndoConflictReason` variants before mutating anything.
-/// For Ingest ops, atomically writes all associated `raw_ids` into `.memivy/raw-overrides.json`
-/// as `status: "undone"` in the same 2PC commit so auto-compile NEVER loops.
-pub fn undo_op(
+/// - For Ingest ops, atomically writes all associated `raw_ids` (including Finder-dropped raws
+///   resolved via `resolve_raw_path`) into `.memivy/raw-overrides.json` as `status: "undone"`
+///   in the same 2PC commit so auto-compile NEVER loops.
+/// - For Trash / MergeArchive ops, atomically removes created `.trash/` artifacts so no orphan
+///   sidecars remain in `.trash/`.
+pub fn undo_op<F>(
     vault_root: &Path,
     state_db: &StateDb,
     blobs: &BlobStore,
     op_id: &str,
-) -> Result<UndoResult> {
+    resolve_raw_path: F,
+) -> Result<UndoResult>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let Some(orig_op) = state_db.read_op_receipt(op_id)? else {
         return Err(VaultError::Unavailable);
     };
@@ -899,13 +943,16 @@ pub fn undo_op(
 
     // Critical anti-loop rule: undoing an Ingest atomically records its raw_ids in
     // `.memivy/raw-overrides.json` as `status: "undone"` inside the exact same 2PC commit!
+    // Resolves via `resolve_raw_path` first so Finder-dropped `raw/*.md` files work too.
     if orig_op.action == OpAction::Ingest && !orig_op.raw_ids.is_empty() {
         let overrides_path = vault_root.join(RAW_OVERRIDES_REL);
         let before_overrides = fs::read(&overrides_path).ok();
         let mut overrides = layout::load_raw_overrides(vault_root)?;
         let ts = Local::now().to_rfc3339();
         for raw_id in &orig_op.raw_ids {
-            if let Ok(raw_rel) = layout::raw_rel_path_from_id(raw_id) {
+            let resolved =
+                resolve_raw_path(raw_id).or_else(|| layout::raw_rel_path_from_id(raw_id).ok());
+            if let Some(raw_rel) = resolved {
                 overrides.entries.insert(
                     raw_rel,
                     RawOverrideEntry {
@@ -929,6 +976,28 @@ pub fn undo_op(
             after_meta: None,
             internal_meta: true,
         });
+    }
+
+    // Atomically clean up any `.trash/` file + sidecar created by this `Trash` or `MergeArchive`
+    // op so undone items never leave orphan `.trash/` entries behind!
+    for trash_rel in state_db.read_op_trash_artifacts(op_id)? {
+        if trash_rel.starts_with(".trash/")
+            && let Ok(abs) = safe_vault_join(vault_root, &trash_rel)
+            && abs.is_file()
+        {
+            let before_trash = fs::read(&abs).ok();
+            prepared_files.push(PreparedFileWrite {
+                rel_path: trash_rel,
+                record_kind: None,
+                record_id: None,
+                op_kind: ChangeOpKind::Trash,
+                before_bytes: before_trash,
+                after_bytes: None,
+                before_meta: None,
+                after_meta: None,
+                internal_meta: true,
+            });
+        }
     }
 
     let req_id = format!("undo-{}", orig_op.op_id);
@@ -1072,16 +1141,22 @@ pub fn run_gc_with_policy(
 }
 
 /// Purge history blobs exclusively belonging to permanently erased paths (Empty Trash privacy).
+/// Never deletes blobs or marks `blob_pruned=1` on paths/hashes still active in the Vault.
 pub fn purge_erased_paths_blobs(
     state_db: &StateDb,
     blobs: &BlobStore,
     erased_paths: &[String],
+    active_rel_paths: &HashSet<String>,
     active_surviving_hashes: &HashSet<String>,
 ) -> Result<usize> {
-    if erased_paths.is_empty() {
+    let erased_set: HashSet<&str> = erased_paths
+        .iter()
+        .filter(|p| !active_rel_paths.contains(*p))
+        .map(String::as_str)
+        .collect();
+    if erased_set.is_empty() {
         return Ok(0);
     }
-    let erased_set: HashSet<&str> = erased_paths.iter().map(String::as_str).collect();
     let db = state_db.connect()?;
     let mut candidate_hashes: HashSet<String> = HashSet::new();
     let mut kept_hashes: HashSet<String> = active_surviving_hashes.clone();
@@ -1116,21 +1191,17 @@ pub fn purge_erased_paths_blobs(
         }
     }
 
-    let mut db = state_db.connect()?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for path in erased_paths {
-        tx.execute(
-            "UPDATE op_changes SET blob_pruned=1 WHERE rel_path=?1",
-            [path],
-        )?;
+    if !deleted.is_empty() {
+        let mut db = state_db.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for hash in &deleted {
+            tx.execute(
+                "UPDATE op_changes SET blob_pruned=1 WHERE before_sha256=?1 OR after_sha256=?1",
+                [hash],
+            )?;
+        }
+        tx.commit()?;
     }
-    for hash in &deleted {
-        tx.execute(
-            "UPDATE op_changes SET blob_pruned=1 WHERE before_sha256=?1 OR after_sha256=?1",
-            [hash],
-        )?;
-    }
-    tx.commit()?;
     Ok(deleted.len())
 }
 

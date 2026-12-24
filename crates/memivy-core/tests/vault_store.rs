@@ -1246,3 +1246,286 @@ fn vault_switch_move_mcp_live_reload_merge_archive_and_meta_only_diff() {
     drop(session);
     let _drained = guard.wait_for_sessions().unwrap();
 }
+
+#[test]
+fn critic_regressions_trash_undo_backup_vault_id_2pc_io_error_dataless_watcher_and_finder_raw() {
+    // 1. Undoing Trash and MergeArchive cleans `.trash/` orphans so `empty_trash()` never prunes active history!
+    let (dir, store) = temp_vault();
+    let rec = store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::User,
+            action: OpAction::Edit,
+            summary: "Create active note".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("active-note".into()),
+                title: "Active Note".into(),
+                summary: "Keep history".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "Version 1 body".into(),
+            }],
+        })
+        .unwrap();
+    let rel = rec.touched_paths[0].clone();
+    let sha1 = store.read_wiki(&rel).unwrap().content_sha256;
+    let edit_rec = store
+        .edit_wiki_page(
+            &Uuid::new_v4().to_string(),
+            &rel,
+            &sha1,
+            "Active Note",
+            "v2",
+            vec![],
+            false,
+            "Version 2 body",
+            None,
+        )
+        .unwrap();
+    let sha2 = store.read_wiki(&rel).unwrap().content_sha256;
+
+    let trash_rec = store.trash_wiki(&rel, Some(&sha2)).unwrap();
+    assert_eq!(store.list_trash().unwrap().len(), 1);
+    let undo_trash = store.undo_op(&trash_rec.op_id).unwrap();
+    assert!(undo_trash.conflicts.is_empty());
+    // `.trash/` must be empty now (no orphan copy/sidecar leaked)!
+    assert!(store.list_trash().unwrap().is_empty());
+    store.empty_trash().unwrap();
+    // Active page's earlier edit history MUST remain intact (blob_pruned == false)!
+    let edit_changes = store.op_changes(&edit_rec.op_id).unwrap();
+    assert!(!edit_changes[0].blob_pruned);
+    assert!(edit_changes[0].before_body.is_some());
+
+    // 2. `restore_backup_zip` preserves the active `vault_id` across restore & restart, and rejects symlinks!
+    let backup_zip = dir.path().join("vault-a.zip");
+    store.export_backup_zip(&backup_zip, false).unwrap();
+    let app_b = dir.path().join("app-b");
+    let vault_b = dir.path().join("vault-b");
+    let store_b = VaultStore::open(&app_b, Some(&vault_b), true).unwrap();
+    let id_b = store_b.vault_id().to_owned();
+    store_b.restore_backup_zip(&backup_zip).unwrap();
+    let reopened_b = VaultStore::open(&app_b, Some(&vault_b), true).unwrap();
+    assert_eq!(reopened_b.vault_id(), id_b);
+    assert!(reopened_b.read_wiki(&rel).is_ok());
+
+    let symlink_zip = dir.path().join("symlink.zip");
+    {
+        let f = File::create(&symlink_zip).unwrap();
+        let mut zw = ZipWriter::new(f);
+        zw.add_symlink(
+            "wiki/sym.md",
+            "/etc/passwd",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    assert_eq!(
+        inspect_vault_zip(&symlink_zip).unwrap_err(),
+        VaultError::ZipSlip
+    );
+    assert_eq!(
+        store_b.restore_backup_zip(&symlink_zip).unwrap_err(),
+        VaultError::ZipSlip
+    );
+
+    // 3. `commit_2pc` rolls back file 1 and deletes `pending_ops` if writing file 2 fails mid-commit!
+    let blocker_dir = store.vault_root().join("wiki/dir-blocker.md");
+    fs::create_dir_all(&blocker_dir).unwrap();
+    let before_rel_bytes = fs::read(store.vault_root().join(&rel)).unwrap();
+    let mid_err = vault::history::commit_2pc(
+        store.vault_root(),
+        store.state_db(),
+        store.blob_store(),
+        vault::history::CommitPlan {
+            request_id: Uuid::new_v4().to_string(),
+            fingerprint: vec![9u8; 32],
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::Ai,
+            action: OpAction::Lint,
+            summary: "Should roll back on mid-commit IO error".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            clear_compile_error_raw_ids: vec![],
+            mark_undone_op_id: None,
+            files: vec![
+                vault::history::PreparedFileWrite {
+                    rel_path: rel.clone(),
+                    record_kind: Some(RecordKind::Wiki),
+                    record_id: Some("pg_x".into()),
+                    op_kind: ChangeOpKind::Update,
+                    before_bytes: Some(before_rel_bytes.clone()),
+                    after_bytes: Some(b"corrupted partial write".to_vec()),
+                    before_meta: None,
+                    after_meta: None,
+                    internal_meta: false,
+                },
+                vault::history::PreparedFileWrite {
+                    rel_path: "wiki/dir-blocker.md".into(),
+                    record_kind: Some(RecordKind::Wiki),
+                    record_id: Some("pg_y".into()),
+                    op_kind: ChangeOpKind::Create,
+                    before_bytes: None,
+                    after_bytes: Some(b"cannot overwrite dir".to_vec()),
+                    before_meta: None,
+                    after_meta: None,
+                    internal_meta: false,
+                },
+            ],
+        },
+    );
+    assert!(mid_err.is_err());
+    assert_eq!(
+        fs::read(store.vault_root().join(&rel)).unwrap(),
+        before_rel_bytes
+    );
+    let pending_count: i64 = store
+        .state_db()
+        .connect()
+        .unwrap()
+        .query_row("SELECT count(*) FROM pending_ops", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pending_count, 0);
+    fs::remove_dir_all(&blocker_dir).unwrap();
+
+    // 4. Finder-dropped `raw/my-notes.md` (non-24-char ID) Ingest -> Undo sets `Undone` (no loop!).
+    fs::write(
+        store.vault_root().join("raw/my-notes.md"),
+        "Dropped directly via Finder without frontmatter.",
+    )
+    .unwrap();
+    store.sync_from_disk().unwrap();
+    assert_eq!(
+        store.read_raw("my-notes").unwrap().status,
+        RawCompileStatus::Pending
+    );
+    let finder_ingest = store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::Ai,
+            action: OpAction::Ingest,
+            summary: "Compile Finder drop".into(),
+            raw_ids: vec!["my-notes".into()],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("finder-compiled".into()),
+                title: "Finder Compiled".into(),
+                summary: "From Finder drop".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec!["raw/my-notes.md".into()],
+                body: "Compiled from Finder.".into(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        store.read_raw("my-notes").unwrap().status,
+        RawCompileStatus::Compiled
+    );
+    let undo_finder = store.undo_op(&finder_ingest.op_id).unwrap();
+    assert!(undo_finder.conflicts.is_empty());
+    assert_eq!(
+        store.read_raw("my-notes").unwrap().status,
+        RawCompileStatus::Undone
+    );
+
+    // 5. `restore_trash` for `RecordKind::Raw` refuses to overwrite an existing `raw/` file!
+    let raw_dup = capture_user_raw(&store, "Original raw note");
+    store.trash_raw(&raw_dup.raw_id, false).unwrap();
+    let trash_raw_name = store.list_trash().unwrap()[0].trash_name.clone();
+    // Recreate a file at the exact same raw path -> restore_trash MUST fail with DestinationExists!
+    fs::write(store.vault_root().join(&raw_dup.rel_path), b"newer file").unwrap();
+    assert_eq!(
+        store.restore_trash(&trash_raw_name).unwrap_err(),
+        VaultError::DestinationExists
+    );
+    assert_eq!(
+        fs::read(store.vault_root().join(&raw_dup.rel_path)).unwrap(),
+        b"newer file"
+    );
+
+    // 6. Unicode case-folding byte expansion ('İ' U+0130 -> 3 bytes lowercase) never panics in `search_fts`!
+    let turkish = format!("{} targetkeyword", "İ".repeat(200));
+    store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::User,
+            action: OpAction::Edit,
+            summary: "Turkish I test".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("turkish-case".into()),
+                title: "Turkish Case".into(),
+                summary: "Unicode test".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: turkish,
+            }],
+        })
+        .unwrap();
+    let res = store
+        .search_fts(&FtsSearchRequest {
+            queries: vec!["targetkeyword".into()],
+            scope: SearchScopeKind::Wiki,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(res.items.len(), 1);
+
+    // 7. `VaultWatcher::drop()` never deadlocks even when >64 burst signals saturate the channel!
+    let watcher = store.start_watcher(|| {}).unwrap();
+    for _ in 0..200 {
+        watcher.trigger_rescan();
+    }
+    drop(watcher);
+
+    // 8. Cold `rebuild_cache()` with evicted `.icloud` stub inserts placeholder & preserves synced `index.md`!
+    let (_d_cloud, cloud_store) = temp_vault();
+    let synced_index = "<!-- Auto-generated by Memivy -->\n# Memivy Index\n\n## Uncategorized\n- [Cloud Page](wiki/cloud-page.md) — Stored in iCloud.\n";
+    fs::write(cloud_store.vault_root().join(INDEX_REL), synced_index).unwrap();
+    fs::write(
+        cloud_store.vault_root().join("wiki/.cloud-page.md.icloud"),
+        b"placeholder",
+    )
+    .unwrap();
+    cloud_store.rebuild_cache().unwrap();
+    let list = cloud_store.list_wiki(&WikiListQuery::default()).unwrap();
+    assert_eq!(list.items.len(), 1);
+    assert!(list.items[0].evicted_in_icloud);
+    assert_eq!(list.items[0].record_key.rel_path, "wiki/cloud-page.md");
+    // `regenerate_index_if_changed` must NOT shrink/overwrite the synced `index.md`!
+    assert!(!cloud_store.regenerate_index_if_changed().unwrap());
+    assert_eq!(cloud_store.read_index().unwrap(), synced_index);
+
+    // 9. External `.memivy/vault-meta.json` change sets `changed_meta` & `wiki_metadata_changed`!
+    let (_d_meta, meta_store) = temp_vault();
+    let mut vm: VaultMeta = serde_json::from_slice(
+        &fs::read(meta_store.vault_root().join(layout::VAULT_META_REL)).unwrap(),
+    )
+    .unwrap();
+    vm.collections.push(CollectionMeta {
+        id: "synced-col".into(),
+        name: "Synced Collection".into(),
+        description: "Added from Mac B".into(),
+    });
+    fs::write(
+        meta_store.vault_root().join(layout::VAULT_META_REL),
+        layout::serialize_vault_meta(&vm).unwrap(),
+    )
+    .unwrap();
+    let meta_sync = meta_store.sync_from_disk().unwrap();
+    assert!(meta_sync.changed_meta);
+    assert!(meta_sync.wiki_metadata_changed);
+}
