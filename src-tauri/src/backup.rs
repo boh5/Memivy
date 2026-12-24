@@ -1,13 +1,36 @@
-//! Native file selection and restart coordination; database rules stay in core.
+//! Portable Vault `.zip` backup/restore with native file panels and restart coordination.
 use crate::errors::HostError;
 use crate::workspace::{HostResult, Workspace, blocking, require_main};
-use memivy_core::memory::{PreparedRestore, RestoreResult};
-use std::{path::PathBuf, sync::atomic::Ordering};
+use memivy_core::{fs_util::write_json_pretty, vault::inspect_vault_zip};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::PathBuf, sync::atomic::Ordering};
 use tauri::{Emitter, Manager};
+
+const LAST_RESTORE_RESULT_FILE: &str = "last-restore-result.json";
 
 pub(crate) struct RestartRequest {
     pub id: String,
     pub committing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StagedBackup {
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PreparedRestore {
+    pub id: String,
+    pub memories: usize,
+    pub captures: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RestoreResult {
+    pub message: String,
+    pub message_code: Option<String>,
+    pub error_code: Option<String>,
+    pub previous_backup: Option<String>,
 }
 
 async fn select_file(app: &tauri::AppHandle, save: bool) -> HostResult<Option<PathBuf>> {
@@ -25,8 +48,12 @@ async fn select_file(app: &tauri::AppHandle, save: bool) -> HostResult<Option<Pa
                 .unwrap_or_default()
                 .as_secs();
             panel.setNameFieldStringValue(&NSString::from_str(&format!(
-                "Memivy-backup-{timestamp}.db"
+                "Memivy-backup-{timestamp}.zip"
             )));
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(
+                "zip",
+            )])));
             panel.setMessage(Some(&NSString::from_str(&crate::i18n::text(
                 &handle,
                 "backupSave",
@@ -46,7 +73,7 @@ async fn select_file(app: &tauri::AppHandle, save: bool) -> HostResult<Option<Pa
             panel.setAllowsMultipleSelection(false);
             #[allow(deprecated)]
             panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(
-                "db",
+                "zip",
             )])));
             panel.setMessage(Some(&NSString::from_str(&crate::i18n::text(
                 &handle,
@@ -66,8 +93,9 @@ async fn select_file(app: &tauri::AppHandle, save: bool) -> HostResult<Option<Pa
     .map_err(|_| HostError::new("file_dialog_failed"))?;
     rx.await.map_err(|_| HostError::new("file_dialog_failed"))
 }
+
 #[tauri::command]
-pub async fn backup_create(
+pub(crate) async fn backup_create(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Workspace>,
@@ -77,15 +105,16 @@ pub async fn backup_create(
     let Some(path) = select_file(&app, true).await? else {
         return Ok(None);
     };
-    let store = state.store.clone();
+    let store = state.store();
     blocking(move || {
-        store.backup(&path)?;
+        store.export_backup_zip(&path, true)?;
         Ok(Some(path.to_string_lossy().into_owned()))
     })
     .await
 }
+
 #[tauri::command]
-pub async fn backup_prepare(
+pub(crate) async fn backup_prepare(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Workspace>,
@@ -95,22 +124,35 @@ pub async fn backup_prepare(
     let Some(path) = select_file(&app, false).await? else {
         return Ok(None);
     };
-    let store = state.store.clone();
-    blocking(move || store.prepare_restore(&path).map(Some)).await
+    let check_path = path.clone();
+    let info = blocking(move || inspect_vault_zip(&check_path)).await?;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .prepared_backups
+        .lock()
+        .unwrap()
+        .insert(id.clone(), StagedBackup { path });
+    Ok(Some(PreparedRestore {
+        id,
+        memories: info.wiki_count,
+        captures: info.raw_count,
+    }))
 }
+
 #[tauri::command]
-pub async fn backup_discard(
+pub(crate) async fn backup_discard(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Workspace>,
     id: String,
 ) -> HostResult<()> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
-    let store = state.store.clone();
-    blocking(move || store.discard_prepared_restore(&id)).await
+    state.prepared_backups.lock().unwrap().remove(&id);
+    Ok(())
 }
+
 #[tauri::command]
-pub async fn backup_restore(
+pub(crate) async fn backup_restore(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     id: String,
@@ -119,6 +161,9 @@ pub async fn backup_restore(
     require_main(&window)?;
     {
         let state = app.state::<Workspace>();
+        if !state.prepared_backups.lock().unwrap().contains_key(&id) {
+            return Err(HostError::new("unavailable"));
+        }
         let mut request = state.restore_request.lock().unwrap();
         if request.is_some() {
             return Err(HostError::new("restore_busy"));
@@ -134,27 +179,37 @@ pub async fn backup_restore(
     })
     .await
 }
+
 #[tauri::command]
-pub async fn backup_result(
+pub(crate) async fn backup_result(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Workspace>,
 ) -> HostResult<Option<RestoreResult>> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
-    let store = state.store.clone();
-    blocking(move || store.last_restore_result()).await
+    let path = state.app_dir.join(LAST_RESTORE_RESULT_FILE);
+    crate::updates::spawn_blocking(move || {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let parsed = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RestoreResult>(&bytes).ok());
+        let _ = fs::remove_file(&path);
+        Ok(parsed)
+    })
+    .await
+    .map_err(|_| HostError::new("operation_failed"))?
 }
+
 pub(crate) fn cancel_restart(app: &tauri::AppHandle) {
     let state = app.state::<Workspace>();
     if let Some(request) = state.restore_request.lock().unwrap().take() {
-        let id = request.id;
-        let store = state.store.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = blocking(move || store.discard_prepared_restore(&id)).await;
-        });
+        state.prepared_backups.lock().unwrap().remove(&request.id);
         let _ = app.emit("restore-cancelled", ());
     }
 }
+
 pub(crate) fn finish_restart(app: &tauri::AppHandle) -> bool {
     let state = app.state::<Workspace>();
     let id = {
@@ -168,27 +223,43 @@ pub(crate) fn finish_restart(app: &tauri::AppHandle) -> bool {
         request.committing = true;
         request.id.clone()
     };
-    let store = state.store.clone();
+    let staged = state.prepared_backups.lock().unwrap().remove(&id);
+    let Some(staged) = staged else {
+        state.restore_request.lock().unwrap().take();
+        let _ = app.emit("restore-cancelled", ());
+        return false;
+    };
+
+    state.pause_watcher();
+    let store = state.store();
+    let app_dir = state.app_dir.clone();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let staged = id.clone();
-        match blocking(move || store.arm_restore(&staged)).await {
-            Ok(()) => {
+        let zip_path = staged.path;
+        match blocking(move || store.restore_backup_zip(&zip_path)).await {
+            Ok(res) => {
+                let record = RestoreResult {
+                    message: String::new(),
+                    message_code: Some("restore_completed".into()),
+                    error_code: None,
+                    previous_backup: Some(res.previous_backup.to_string_lossy().into_owned()),
+                };
+                let _ = write_json_pretty(
+                    &app_dir.join(LAST_RESTORE_RESULT_FILE),
+                    &record,
+                    Some(0o600),
+                );
                 app.state::<Workspace>()
                     .exiting
                     .store(true, Ordering::Relaxed);
                 app.request_restart();
             }
-            Err(message) => {
-                app.state::<Workspace>()
-                    .restore_request
-                    .lock()
-                    .unwrap()
-                    .take();
-                let store = app.state::<Workspace>().store.clone();
-                let _ = blocking(move || store.discard_prepared_restore(&id)).await;
+            Err(error) => {
+                let state = app.state::<Workspace>();
+                state.restore_request.lock().unwrap().take();
+                state.restart_watcher(&app);
                 let _ = app.emit("restore-cancelled", ());
-                crate::desktop::set_error(&app, message.to_string());
+                crate::desktop::set_error(&app, error.to_string());
             }
         }
     });

@@ -197,9 +197,8 @@ pub fn text(app: &tauri::AppHandle, key: &str) -> String {
 pub fn setup(app: &tauri::AppHandle) {
     let path = app
         .state::<crate::workspace::Workspace>()
-        .store
-        .database_path()
-        .with_file_name("ui-preferences.json");
+        .app_dir
+        .join("ui-preferences.json");
     app.manage(Languages::new(path, &system_languages()));
 }
 /// Call on the UI thread. Retrying a menu never aborts application startup.

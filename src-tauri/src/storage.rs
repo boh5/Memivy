@@ -63,6 +63,26 @@ pub(crate) fn application_root(
     Ok(selected)
 }
 
+pub(crate) fn ensure_vault_isolation(
+    identifier: &str,
+    home: &Path,
+    vault_path: &Path,
+) -> Result<(), String> {
+    if identifier == DEVELOPMENT_IDENTIFIER {
+        memivy_core::vault::layout::ensure_dev_not_touching_prod(vault_path, home)
+            .map_err(|_| "Memivy Dev cannot open the production Vault folder.".to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn production_vault_path(home: &Path) -> Option<PathBuf> {
+    let prod_app = home.join("Library/Application Support/com.memivy.app");
+    memivy_core::vault::VaultConfig::read(&prod_app)
+        .ok()
+        .flatten()
+        .map(|cfg| cfg.vault_path)
+}
+
 pub(crate) fn validate_config_path(path: &Path, home: Option<&Path>) -> Result<(), String> {
     // Keep the storage boundary error semantic so the IPC layer can localize it.
     // Never return translated text from this validation helper.
@@ -163,6 +183,42 @@ mod tests {
         for path in [alias.clone(), alias.join("qa"), home.path().join("LIBRARY")] {
             assert!(application_root(DEVELOPMENT_IDENTIFIER, home.path(), Some(&path)).is_err());
         }
+    }
+
+    #[test]
+    fn development_rejects_production_default_and_configured_vault_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let prod_default = home.path().join("Memivy");
+        assert!(
+            ensure_vault_isolation(DEVELOPMENT_IDENTIFIER, home.path(), &prod_default).is_err()
+        );
+        assert!(
+            ensure_vault_isolation(
+                DEVELOPMENT_IDENTIFIER,
+                home.path(),
+                &prod_default.join("sub")
+            )
+            .is_err()
+        );
+        let prod_app = home
+            .path()
+            .join("Library/Application Support/com.memivy.app");
+        let custom_prod = home.path().join("CustomProdVault");
+        std::fs::create_dir_all(&prod_app).unwrap();
+        std::fs::create_dir_all(&custom_prod).unwrap();
+        memivy_core::vault::VaultConfig {
+            vault_path: custom_prod.clone(),
+        }
+        .save(&prod_app)
+        .unwrap();
+        assert!(ensure_vault_isolation(DEVELOPMENT_IDENTIFIER, home.path(), &custom_prod).is_err());
+        assert_eq!(
+            production_vault_path(home.path()).as_deref(),
+            Some(custom_prod.as_path())
+        );
+        let isolated = home.path().join("DevVault");
+        assert!(ensure_vault_isolation(DEVELOPMENT_IDENTIFIER, home.path(), &isolated).is_ok());
+        assert!(ensure_vault_isolation("com.memivy.app", home.path(), &prod_default).is_ok());
     }
 
     #[test]

@@ -34,6 +34,11 @@ pub fn mcp_root_lock(app_dir: &Path, exclusive: bool) -> Result<(File, File)> {
     let dir = locks_dir(app_dir)?;
     let admission = lock_file_until(&dir.join(ADMISSION_LOCK), exclusive, LOCK_TIMEOUT)?;
     let request = lock_file_until(&dir.join(REQUEST_LOCK), exclusive, LOCK_TIMEOUT)?;
+    if !exclusive {
+        // Release admission once registered on the request lock so updates and exclusive
+        // transitions can close new admission immediately while draining in-flight calls.
+        admission.unlock()?;
+    }
     Ok((admission, request))
 }
 

@@ -368,13 +368,30 @@ impl VaultConfig {
 
 /// Resolve default Vault root for the current app mode.
 /// Production (`!is_dev && !env_override`): `~/Memivy` (Finder-visible, zero TCC loops).
-/// Dev or QA (`MEMIVY_DATA_DIR` set): `<app_dir>/vault`.
+/// Dev or QA (`MEMIVY_DATA_DIR` set to a non-production app dir): `<app_dir>/vault`.
 pub fn default_vault_root(app_dir: &Path, home: &Path, is_dev: bool, qa_isolated: bool) -> PathBuf {
     if is_dev || qa_isolated {
         app_dir.join("vault")
     } else {
         home.join("Memivy")
     }
+}
+
+/// Returns `true` when `MEMIVY_DATA_DIR` is explicitly set AND `app_dir` is NOT the standard
+/// production `~/Library/Application Support/com.memivy.app` (case-insensitive on macOS).
+pub fn is_qa_isolated_app_dir(app_dir: &Path, home: &Path) -> bool {
+    is_qa_isolated_with_override(std::env::var_os("MEMIVY_DATA_DIR").is_some(), app_dir, home)
+}
+
+/// Pure helper backing [`is_qa_isolated_app_dir`] for deterministic unit testing.
+pub fn is_qa_isolated_with_override(env_override: bool, app_dir: &Path, home: &Path) -> bool {
+    if !env_override {
+        return false;
+    }
+    let prod_app_dir = home.join("Library/Application Support/com.memivy.app");
+    let resolved_app = resolve_absolute_path(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
+    let resolved_prod = resolve_absolute_path(&prod_app_dir).unwrap_or(prod_app_dir);
+    !is_same_path_case_insensitive(&resolved_app, &resolved_prod)
 }
 
 /// Classification of a user-chosen candidate Vault folder.

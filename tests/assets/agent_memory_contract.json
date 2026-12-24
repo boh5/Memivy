@@ -1,48 +1,48 @@
 {
-  "version": 2,
-  "scope": "Current Agent and manual-save core acceptance; native acceptance is recorded separately",
+  "version": 3,
+  "scope": "Current LLM Wiki VaultStore and Wiki Agent core acceptance; native acceptance is recorded separately",
   "cases": [
     {
       "id": "save-01",
-      "test": "discussions_and_drafts_are_not_memories_and_manual_save_retains_provenance",
-      "file": "crates/memivy-core/tests/memory_data.rs",
-      "check": "Conversations and drafts do not automatically become facts; explicit saving preserves selected text and provenance."
+      "test": "query_tier2_scaling_citations_and_raw_first_wiki_updates",
+      "file": "crates/memivy-core/tests/wiki_agent.rs",
+      "check": "Conversations do not automatically become facts; explicit wiki updates archive user messages to raw/ first and bind source provenance."
     },
     {
       "id": "save-02",
-      "test": "explicit_selected_text_appends_exactly_and_remains_independently_undoable",
-      "file": "crates/memivy-core/tests/memory_intelligence.rs",
-      "check": "Manual saving appends exactly once with its own receipt; undo preserves the original text."
+      "test": "ingest_single_pass_create_append_ceiling_offline_fail_and_undo_no_loop",
+      "file": "crates/memivy-core/tests/wiki_agent.rs",
+      "check": "Wiki ingest compiles raw input with receipts and append limits; undo marks raw undone without re-triggering auto-compile."
     },
     {
       "id": "save-03",
-      "test": "stale_manual_save_target_leaves_no_archive_or_new_memory",
-      "file": "crates/memivy-core/tests/memory_data.rs",
-      "check": "A version conflict does not overwrite the target or create an extra memory or source archive."
+      "test": "ingest_enforces_anti_shrinkage_existing_collections_and_active_draft_deferral",
+      "file": "crates/memivy-core/tests/wiki_agent.rs",
+      "check": "Active editor drafts defer AI ingest cleanly and anti-shrinkage prevents destructive overwrites."
     },
     {
       "id": "save-04",
-      "test": "grouped_undo_conflict_rolls_back_every_memory_and_membership",
-      "file": "crates/memivy-core/tests/agent_execution.rs",
-      "check": "If any grouped undo conflicts, none of the changes are applied."
+      "test": "undo_ingest_sets_undone_override_and_all_six_undo_conflict_reasons",
+      "file": "crates/memivy-core/tests/vault_store.rs",
+      "check": "Undo detects newer edits, external edits, active drafts, deleted files, iCloud dataless files, and pruned blobs before mutating disk."
     },
     {
       "id": "save-05",
-      "test": "reading_v1_then_writing_v2_keeps_the_cited_v1_available",
-      "file": "crates/memivy-core/tests/agent_workflows.rs",
-      "check": "The version read remains separate from the newly written version; citations still open the original evidence."
+      "test": "lint_proposes_diffs_enforces_raw_read_and_detects_apply_conflicts",
+      "file": "crates/memivy-core/tests/wiki_agent.rs",
+      "check": "Lint stages diffs without mutating disk until confirmed, requires raw_read for contradictions, detects external edits, and supports 1-click undo."
     },
     {
       "id": "save-07",
-      "test": "streaming_cancellation_retains_visible_prefix_and_stops_before_tools",
-      "file": "crates/memivy-core/tests/agent_workflows.rs",
-      "check": "Cancellation preserves visible text and prevents subsequent writes."
+      "test": "batch_ingest_honors_cancellation_and_discussion_generates_title",
+      "file": "crates/memivy-core/tests/wiki_agent.rs",
+      "check": "Batch ingest stops cleanly on cancellation leaving remaining raw notes pending."
     },
     {
       "id": "save-08",
-      "test": "concurrent_writers_deduplicate_and_only_one_edit_wins",
-      "file": "crates/memivy-core/tests/memory_data.rs",
-      "check": "Concurrent writes are deduplicated and only one competing version update succeeds."
+      "test": "two_phase_commit_crash_recovery_rolls_back_partial_and_rolls_forward_complete",
+      "file": "crates/memivy-core/tests/vault_store.rs",
+      "check": "Two-phase commit rolls back partial writes and rolls forward complete writes on reopen."
     }
   ]
 }

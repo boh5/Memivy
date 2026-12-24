@@ -10,8 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager};
+
 #[derive(Default)]
 pub(crate) struct ModelTests(Mutex<Vec<Proof>>);
+
 struct Proof {
     token: String,
     revision: String,
@@ -20,60 +22,59 @@ struct Proof {
     at: Instant,
     candidate: Binding,
 }
+
 #[derive(Serialize)]
 pub(crate) struct View {
     revision: String,
     llm: Option<BindingView>,
-    embedding: BindingView,
     voice: BindingView,
+    auto_compile: bool,
 }
+
 #[derive(Serialize)]
 pub(crate) struct BindingView {
     #[serde(flatten)]
     binding: Binding,
     has_key: bool,
 }
+
 impl From<Binding> for BindingView {
     fn from(mut binding: Binding) -> Self {
         let has_key = binding.api_key.take().is_some_and(|k| !k.is_empty());
         Self { binding, has_key }
     }
 }
-fn view(r: ModelSettings) -> View {
+
+fn view(r: ModelSettings, auto_compile: bool) -> View {
     View {
         revision: r.revision,
         llm: r.llm.map(Into::into),
-        embedding: r.embedding.into(),
         voice: r.voice.into(),
+        auto_compile,
     }
 }
+
 pub(crate) fn load(state: &Workspace) -> HostResult<ModelSettings> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    crate::storage::validate_config_path(
-        &state
-            .store
-            .database_path()
-            .parent()
-            .unwrap()
-            .join("models.json"),
-        home.as_deref(),
-    )?;
+    crate::storage::validate_config_path(&state.app_dir.join("models.json"), home.as_deref())?;
     crate::storage::validate_config_path(&state.config, home.as_deref())?;
-    ModelSettings::with_legacy(state.store.database_path().parent().unwrap(), &state.config)
-        .map_err(HostError::from)
+    ModelSettings::with_legacy(&state.app_dir, &state.config).map_err(HostError::from)
 }
+
 pub(crate) fn read_llm(state: &Workspace) -> HostResult<ModelConfig> {
-    if ModelSettings::exists(state.store.database_path().parent().unwrap()) {
-        ModelSettings::read(state.store.database_path().parent().unwrap())?
+    if ModelSettings::exists(&state.app_dir) {
+        ModelSettings::read(&state.app_dir)?
             .llm_config()
             .map_err(HostError::from)
     } else {
         ModelConfig::read(&state.config).map_err(HostError::from)
     }
 }
+
 fn changed(window: &tauri::WebviewWindow) {
     let _ = window.app_handle().emit("settings-changed", ());
 }
+
 #[tauri::command]
 pub(crate) fn models_load(
     window: tauri::WebviewWindow,
@@ -81,8 +82,11 @@ pub(crate) fn models_load(
 ) -> HostResult<View> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
-    load(&state).map(view)
+    let settings = load(&state)?;
+    let auto_compile = state.store().state_db().auto_compile().unwrap_or(true);
+    Ok(view(settings, auto_compile))
 }
+
 #[derive(Serialize)]
 pub(crate) struct TestResult {
     token: Option<String>,
@@ -90,6 +94,7 @@ pub(crate) struct TestResult {
     message: String,
     message_params: serde_json::Value,
 }
+
 fn prepare_binding(binding: &mut Binding, previous: Option<&Binding>) {
     binding.base_url = binding.base_url.trim().trim_end_matches('/').to_string();
     if binding.api_key.is_none() {
@@ -122,13 +127,12 @@ pub(crate) async fn models_test(
     }
     let previous = match kind.as_str() {
         "llm" => r.llm.as_ref(),
-        "embedding" => Some(&r.embedding),
         "voice" => Some(&r.voice),
         _ => return Err(HostError::new("invalid")),
     };
     prepare_binding(&mut binding, previous);
     let m = binding.model_config()?;
-    let mut message_params = serde_json::json!({});
+    let message_params = serde_json::json!({});
     let message = match kind.as_str() {
         "llm" => {
             let c = memivy_core::model::tools::probe(&m)
@@ -140,24 +144,6 @@ pub(crate) async fn models_test(
                 "model_test_agent_unsupported"
             }
             .to_string()
-        }
-        "embedding" => {
-            let dimension = crate::updates::spawn_blocking(move || {
-                let v = memivy_core::models::embed(
-                    &m,
-                    "Memivy connection test: a personal note.",
-                    None,
-                    Duration::from_secs(15),
-                )?;
-                Ok::<_, String>(v.len())
-            })
-            .await
-            .map_err(|_| HostError::new("model_test_failed"))??;
-            binding.dimensions = Some(dimension);
-            {
-                message_params = serde_json::json!({"dimension": dimension});
-                "model_test_embedding".into()
-            }
         }
         "voice" => {
             crate::updates::spawn_blocking(move || {
@@ -217,7 +203,8 @@ pub(crate) async fn models_apply(
     kind: String,
     mut binding: Option<Binding>,
     token: Option<String>,
-    confirmed: bool,
+    _confirmed: Option<bool>,
+    auto_compile: Option<bool>,
 ) -> HostResult<View> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
@@ -246,7 +233,9 @@ pub(crate) async fn models_apply(
         let proof = proof.ok_or(HostError::new("model_test_required"))?;
         binding = Some(proof.candidate.clone());
     }
-    let root = state.store.database_path().parent().unwrap().to_owned();
+    let root = state.app_dir.clone();
+    let store = state.store();
+    let mut current_auto_compile = store.state_db().auto_compile().unwrap_or(true);
     match kind.as_str() {
         "llm" => {
             if binding.as_ref().is_some_and(|b| b.source == Source::Local) {
@@ -255,28 +244,18 @@ pub(crate) async fn models_apply(
             if let Some(b) = &mut binding {
                 prepare_binding(b, r.llm.as_ref());
                 b.model_config()?;
+                r.llm = Some(b.clone());
+                r.save(&root, &revision)?;
+            } else if auto_compile.is_none() {
+                // Explicit disable/clear of LLM binding when not merely toggling auto_compile.
+                r.llm = None;
+                r.save(&root, &revision)?;
             }
-            r.llm = binding;
-            r.save(&root, &revision)?;
-        }
-        "embedding" => {
-            if let Some(b) = binding {
-                if !confirmed {
-                    return Err(HostError::new("index_confirmation_required"));
-                }
-                r.embedding = b;
-                let store = state.store.clone();
-                let result = crate::updates::spawn_blocking(move || {
-                    store.apply_embedding_model(&mut r, &revision)?;
-                    Ok::<_, String>(r)
-                })
-                .await
-                .map_err(|_| HostError::new("embedding_settings_failed"))?;
-                changed(&window);
-                r = result?;
-            } else {
-                let store = state.store.clone();
-                crate::workspace::blocking(move || store.embedding_control("disable")).await?;
+            // Note: when `binding` is None AND `auto_compile` is Some(flag) (e.g. toggling
+            // auto-compile before configuring an LLM), update `auto_compile` without touching `llm`.
+            if let Some(flag) = auto_compile {
+                store.state_db().set_auto_compile(flag)?;
+                current_auto_compile = flag;
             }
         }
         "voice" => {
@@ -301,36 +280,17 @@ pub(crate) async fn models_apply(
         _ => return Err(HostError::new("invalid")),
     }
     changed(&window);
-    Ok(view(r))
+    Ok(view(r, current_auto_compile))
 }
+
 #[tauri::command]
-pub(crate) async fn models_clear(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, Workspace>,
-    kind: String,
-) -> HostResult<()> {
+pub(crate) async fn models_clear(window: tauri::WebviewWindow, kind: String) -> HostResult<()> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
     if kind == "voice" {
         return crate::voice::clear_model(window.app_handle()).await;
     }
-    if kind != "embedding" {
-        return Err(HostError::new("invalid"));
-    }
-    let store = state.store.clone();
-    crate::updates::spawn_blocking(move || {
-        let root = store.database_path().parent().unwrap().to_owned();
-        let _writer = memivy_core::embedding::lock(&root, "embedding-writer.lock")?;
-        if ModelSettings::read(&root)?.embedding.source == Source::Local {
-            store
-                .embedding_control("disable")
-                .map_err(HostError::from)?;
-        }
-        memivy_core::embedding::cache::HfModelCache::for_user()?.clear()
-    })
-    .await
-    .map_err(|_| HostError::new("model_delete_failed"))?
-    .map_err(|_| HostError::new("model_delete_failed"))
+    Err(HostError::new("invalid"))
 }
 
 fn rollback_config(
@@ -349,6 +309,7 @@ fn rollback_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn public_views_and_test_signatures_never_contain_credentials() {
         let private = Binding {
@@ -368,18 +329,20 @@ mod tests {
             serde_json::to_string(&submitted).unwrap(),
             serde_json::to_string(&response.binding).unwrap()
         );
-        let all = view(ModelSettings {
-            llm: Some(private.clone()),
-            voice: private.clone(),
-            embedding: private,
-            ..ModelSettings::default()
-        });
-        assert!(
-            !serde_json::to_string(&all)
-                .unwrap()
-                .contains("private-fixture-key")
+        let all = view(
+            ModelSettings {
+                llm: Some(private.clone()),
+                voice: private,
+                ..ModelSettings::default()
+            },
+            true,
         );
+        let all_json = serde_json::to_string(&all).unwrap();
+        assert!(!all_json.contains("private-fixture-key"));
+        assert!(!all_json.contains("embedding"));
+        assert!(all_json.contains(r#""auto_compile":true"#));
     }
+
     #[test]
     fn untested_binding_preserves_only_same_provider_endpoint_credentials() {
         let previous = Binding {

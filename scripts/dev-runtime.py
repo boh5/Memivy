@@ -139,7 +139,7 @@ def run(args):
     resources = contents / "Resources"
     for folder in [binaries, resources]:
         folder.mkdir(parents=True, exist_ok=True)
-    for name in ["memivy-mcp", "memivy-speech", "memivy-embedding"]:
+    for name in ["memivy-mcp", "memivy-speech"]:
         shutil.copy2(ROOT / "src-tauri/binaries" / (name + "-aarch64-apple-darwin"), binaries / name)
     shutil.copy2(executable, binaries / NAME)
     shutil.copy2(ROOT / "src-tauri/icons/memivy.icns", resources / "memivy.icns")
