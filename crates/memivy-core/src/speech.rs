@@ -1,8 +1,7 @@
 //! Fixed speech model manifest in the user-wide Memivy model cache.
-use crate::embedding::{
-    ModelDescriptor, Result,
-    cache::{download_file, model_cache_root, verify},
-    lock, private_dir,
+use crate::{
+    fs_util::{lock, private_dir},
+    model_cache::{ModelDescriptor, Result, download_file, model_cache_root, verify},
 };
 use std::{fs, path::PathBuf};
 pub const MODELS: [ModelDescriptor; 2] = [

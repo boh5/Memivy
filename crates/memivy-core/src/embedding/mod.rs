@@ -2,25 +2,17 @@
 pub mod cache;
 pub mod chunk;
 pub mod client;
+pub use crate::fs_util::{lock, private_dir, write_json};
+pub use crate::model_cache::{ModelDescriptor, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fs,
     path::{Path, PathBuf},
 };
 
 pub const DIMENSIONS: usize = 1024;
 pub const MAX_CHARS: usize = 1000;
-#[derive(Clone, Debug, Serialize)]
-pub struct ModelDescriptor {
-    pub repo: &'static str,
-    pub revision: &'static str,
-    pub file: &'static str,
-    pub bytes: u64,
-    pub sha256: &'static str,
-}
 pub const MODEL: ModelDescriptor = ModelDescriptor {
     repo: "Qwen/Qwen3-Embedding-0.6B-GGUF",
     revision: "370f27d7550e0def9b39c1f16d3fbaa13aa67728",
@@ -40,47 +32,8 @@ pub fn fingerprint() -> String {
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-pub type Result<T> = std::result::Result<T, String>;
 pub(crate) fn io(_: impl std::fmt::Display) -> String {
     "model_cache_io".into()
-}
-pub fn private_dir(path: &Path) -> Result<()> {
-    if !path.is_absolute() {
-        return Err("model_cache_path".into());
-    }
-    fs::create_dir_all(path).map_err(io)?;
-    if !fs::symlink_metadata(path).map_err(io)?.is_dir() {
-        return Err("model_cache_path".into());
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io)
-}
-pub fn lock(root: &Path, name: &str) -> Result<File> {
-    private_dir(root)?;
-    let p = root.join(name);
-    if fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file()) {
-        return Err("embedding_busy".into());
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(p)
-        .map_err(io)?;
-    f.try_lock().map_err(|_| "embedding_busy".to_string())?;
-    Ok(f)
-}
-pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let mut f =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or("model_cache_path")?).map_err(io)?;
-    serde_json::to_writer(&mut f, value).map_err(io)?;
-    f.flush().map_err(io)?;
-    f.as_file().sync_all().map_err(io)?;
-    f.persist(path).map_err(io)?;
-    File::open(path.parent().unwrap())
-        .and_then(|f| f.sync_all())
-        .map_err(io)
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
