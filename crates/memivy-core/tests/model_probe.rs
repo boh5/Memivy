@@ -119,17 +119,24 @@ async fn validates_exact_schema_and_categorizes_failures_without_leaking() {
 #[tokio::test]
 async fn timeout_does_not_prevent_capture_or_search() {
     let dir = tempfile::tempdir().unwrap();
-    use memivy_core::memory::{CaptureRequest, MemoryStore, Origin, SearchRequest};
-    let store = MemoryStore::open(dir.path()).unwrap();
+    use memivy_core::vault::{
+        Authorship, CaptureRawRequest, FtsSearchRequest, RawOrigin, SearchScopeKind, VaultStore,
+    };
+    let app_dir = dir.path().join("app");
+    let vault_dir = dir.path().join("vault");
+    let store = VaultStore::open(&app_dir, Some(&vault_dir), true).unwrap();
     store
-        .capture(&CaptureRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
+        .capture_raw(&CaptureRawRequest {
+            request_id: Some(uuid::Uuid::new_v4().to_string()),
             text: "模型失败也保留原话".into(),
-            origin: Origin::User {
-                app: "test".into(),
-                project: None,
-                uri: None,
-            },
+            origin: RawOrigin::User,
+            source_app: "test".into(),
+            authorship: Authorship::User,
+            project: None,
+            session_uri: None,
+            file_name: None,
+            title: None,
+            context: None,
         })
         .unwrap();
     let (url, thread) = endpoint(200, "{}".into(), 200);
@@ -142,7 +149,13 @@ async fn timeout_does_not_prevent_capture_or_search() {
     thread.join().unwrap();
     assert_eq!(
         store
-            .search(&SearchRequest::text("保留原话", 10))
+            .search_fts(&FtsSearchRequest {
+                queries: vec!["保留原话".into()],
+                scope: SearchScopeKind::All,
+                limit: 10,
+                excerpt_chars: 160,
+                ..Default::default()
+            })
             .unwrap()
             .items
             .len(),

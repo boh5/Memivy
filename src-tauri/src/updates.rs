@@ -3,7 +3,7 @@ use crate::{
     errors::HostError,
     workspace::{HostResult, Workspace},
 };
-use memivy_core::memory::{AppUpdateGuard, DataError};
+use memivy_core::vault::{VaultAppUpdateGuard, VaultError, locks};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -147,7 +147,9 @@ impl Updates {
     }
     fn set_automatic(&self, automatic: bool) -> HostResult<()> {
         let mut pending = self.inner.lock().unwrap();
-        memivy_core::embedding::write_json(&self.path, &Preferences { automatic })
+        let bytes = serde_json::to_vec(&Preferences { automatic })
+            .map_err(|_| HostError::new("update_preferences_save_failed"))?;
+        memivy_core::fs_util::write_atomic(&self.path, &bytes, Some(0o600))
             .map_err(|_| HostError::new("update_preferences_save_failed"))?;
         pending.status.automatic = automatic;
         pending.preference_error = None;
@@ -500,7 +502,7 @@ fn session_processes(lock: &Path, pid: Option<i32>, deadline: Instant) -> io::Re
         .collect()
 }
 
-fn stop_legacy_sessions(executable: &Path, guard: &AppUpdateGuard) -> io::Result<()> {
+fn stop_legacy_sessions(executable: &Path, guard: &VaultAppUpdateGuard) -> io::Result<()> {
     const ESRCH: i32 = 3;
     const SIGTERM: i32 = 15;
     let sidecar = bundled_mcp_path(executable)?;
@@ -533,22 +535,25 @@ fn stop_legacy_sessions(executable: &Path, guard: &AppUpdateGuard) -> io::Result
     Ok(())
 }
 
-fn update_gate_error(error: DataError) -> HostError {
+fn update_gate_error(error: VaultError) -> HostError {
     match error {
-        DataError::Busy => HostError::new("update_mcp_busy"),
+        VaultError::Busy => HostError::new("update_mcp_busy"),
         _ => HostError::new("update_install_failed"),
     }
 }
 
-pub(super) fn close_mcp_sessions(guard: &AppUpdateGuard, executable: &Path) -> HostResult<File> {
+pub(super) fn close_mcp_sessions(
+    guard: &VaultAppUpdateGuard,
+    executable: &Path,
+) -> HostResult<File> {
     // Give cooperative sidecars time to flush replies before falling back to
     // SIGTERM for old sessions whose database work has already finished.
     let started = Instant::now();
     loop {
         match guard.wait_for_sessions() {
             Ok(sessions) => return Ok(sessions),
-            Err(DataError::Busy) if started.elapsed() < Duration::from_secs(3) => continue,
-            Err(DataError::Busy) => break,
+            Err(VaultError::Busy) if started.elapsed() < Duration::from_secs(3) => continue,
+            Err(VaultError::Busy) => break,
             Err(error) => return Err(update_gate_error(error)),
         }
     }
@@ -556,7 +561,7 @@ pub(super) fn close_mcp_sessions(guard: &AppUpdateGuard, executable: &Path) -> H
     let started = Instant::now();
     loop {
         match guard.wait_for_sessions() {
-            Err(DataError::Busy) if started.elapsed() < Duration::from_secs(2) => continue,
+            Err(VaultError::Busy) if started.elapsed() < Duration::from_secs(2) => continue,
             result => return result.map_err(update_gate_error),
         }
     }
@@ -580,10 +585,8 @@ pub(crate) fn finish_restart(app: &tauri::AppHandle) -> bool {
     tauri::async_runtime::spawn_blocking(move || {
         let (update, bytes) = payload;
         let result = (|| -> HostResult<()> {
-            let guard = app
-                .state::<Workspace>()
-                .store
-                .prepare_app_update()
+            let app_dir = app.state::<Workspace>().app_dir.clone();
+            let guard = locks::prepare_app_update(&app_dir, Duration::from_secs(3))
                 .map_err(update_gate_error)?;
             let executable =
                 std::env::current_exe().map_err(|_| HostError::new("update_install_failed"))?;

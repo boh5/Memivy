@@ -1,9 +1,9 @@
-//! Native file selection keeps paths in the host; MemoryStore owns all writes.
+//! Native file selection keeps paths in the host; VaultStore owns all writes to `raw/`.
 use crate::errors::HostError;
-use crate::workspace::{HostResult, Workspace, blocking, require_main};
-use memivy_core::memory::{
-    IMPORT_MAX_FILE_BYTES as MAX_FILE_BYTES, IMPORT_MAX_FILES as MAX_FILES,
-    IMPORT_MAX_TOTAL_BYTES as MAX_TOTAL_BYTES, ImportFile, ImportRequest, ImportResult,
+use crate::workspace::{HostResult, UiReceipt, Workspace, blocking, map_op_receipt, require_main};
+use memivy_core::vault::{
+    ImportFileItem, ImportFilesRequest, ImportItemStatus, MAX_IMPORT_FILES as MAX_FILES,
+    MAX_IMPORT_TOTAL_BYTES as MAX_TOTAL_BYTES, MAX_NOTE_BYTES as MAX_FILE_BYTES,
 };
 use serde::Serialize;
 use std::{collections::HashSet, fs, io::Read, path::PathBuf};
@@ -23,16 +23,31 @@ pub(crate) struct ImportPreview {
     files: Vec<FilePreview>,
 }
 
+#[derive(Clone, Serialize)]
+pub(crate) struct UiImportItem {
+    file_name: String,
+    status: &'static str,
+    memory_id: String,
+    version_id: String,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct UiImportResult {
+    request_id: String,
+    items: Vec<UiImportItem>,
+    receipt: Option<UiReceipt>,
+}
+
 pub(crate) struct PendingImport {
     id: String,
-    files: Vec<(FilePreview, Option<ImportFile>)>,
+    files: Vec<(FilePreview, Option<ImportFileItem>)>,
     selection: Option<Vec<String>>,
     applying: bool,
     preparing: bool,
 }
 
 impl PendingImport {
-    fn request(&mut self, file_ids: Vec<String>) -> HostResult<ImportRequest> {
+    fn request(&mut self, file_ids: Vec<String>) -> HostResult<ImportFilesRequest> {
         if self.applying || self.preparing {
             return Err(HostError::new("import_busy"));
         }
@@ -60,7 +75,7 @@ impl PendingImport {
         }
         self.selection = Some(ids);
         self.applying = true;
-        Ok(ImportRequest {
+        Ok(ImportFilesRequest {
             request_id: self.id.clone(),
             files,
         })
@@ -74,8 +89,6 @@ fn reserve_import(pending: &mut Option<PendingImport>, id: &str) -> HostResult<(
     {
         return Err(HostError::new("import_busy"));
     }
-    // A reloaded webview may lose its token. Replacing an idle preview is safe:
-    // it has no writes, and completed requests are idempotent in MemoryStore.
     *pending = Some(PendingImport {
         id: id.to_owned(),
         files: Vec::new(),
@@ -86,7 +99,7 @@ fn reserve_import(pending: &mut Option<PendingImport>, id: &str) -> HostResult<(
     Ok(())
 }
 
-fn read_files(paths: Vec<PathBuf>) -> HostResult<Vec<(FilePreview, Option<ImportFile>)>> {
+fn read_files(paths: Vec<PathBuf>) -> HostResult<Vec<(FilePreview, Option<ImportFileItem>)>> {
     if paths.len() > MAX_FILES {
         return Err(HostError::new("import_file_limit"));
     }
@@ -152,7 +165,7 @@ fn read_files(paths: Vec<PathBuf>) -> HostResult<Vec<(FilePreview, Option<Import
                     return Err("import_file_empty");
                 }
                 total += text.len();
-                Ok(ImportFile { file_name, text })
+                Ok(ImportFileItem { file_name, text })
             })();
             match loaded {
                 Ok(file) => (preview, Some(file)),
@@ -259,7 +272,7 @@ pub(crate) async fn import_apply(
     state: tauri::State<'_, Workspace>,
     id: String,
     file_ids: Vec<String>,
-) -> HostResult<ImportResult> {
+) -> HostResult<UiImportResult> {
     let _work = crate::updates::work()?;
     require_main(&window)?;
     let request = state
@@ -270,8 +283,36 @@ pub(crate) async fn import_apply(
         .filter(|pending| pending.id == id)
         .ok_or_else(|| HostError::new("unavailable"))?
         .request(file_ids)?;
-    let store = state.store.clone();
-    let result = blocking(move || store.import_files(&request)).await;
+    let store = state.store();
+    let result = blocking(move || {
+        let imported = store.import_files(&request)?;
+        let items = imported
+            .items
+            .into_iter()
+            .map(|item| {
+                let version_id = store
+                    .read_raw(&item.raw_id)
+                    .map(|d| d.content_sha256)
+                    .unwrap_or_else(|_| item.raw_id.clone());
+                UiImportItem {
+                    file_name: item.file_name,
+                    status: match item.status {
+                        ImportItemStatus::Imported => "imported",
+                        ImportItemStatus::Duplicate => "duplicate",
+                    },
+                    memory_id: item.raw_id,
+                    version_id,
+                }
+            })
+            .collect();
+        let receipt = imported.receipt.map(|r| map_op_receipt(&store, &r));
+        Ok(UiImportResult {
+            request_id: imported.request_id,
+            items,
+            receipt,
+        })
+    })
+    .await;
     if let Some(pending) = state
         .import_request
         .lock()

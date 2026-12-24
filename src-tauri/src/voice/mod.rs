@@ -3,7 +3,7 @@ mod engine;
 use crate::workspace::HostResult;
 use memivy_core::models::{Binding, ModelSettings, Source};
 use memivy_core::{
-    embedding::{private_dir, write_json},
+    fs_util::{private_dir, write_json},
     speech::SpeechCache,
 };
 use serde::{Deserialize, Serialize};
@@ -614,9 +614,8 @@ impl Service {
 pub fn setup(app: &tauri::AppHandle) -> HostResult<()> {
     let root = app
         .state::<crate::workspace::Workspace>()
-        .store
-        .database_path()
-        .with_file_name("voice");
+        .app_dir
+        .join("voice");
     // A broken optional voice configuration must never prevent ordinary capture.
     let mut setup_error = private_dir(&root)
         .err()

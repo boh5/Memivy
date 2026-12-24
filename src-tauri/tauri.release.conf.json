@@ -7,7 +7,6 @@
     "active": true,
     "externalBin": [
       "binaries/memivy-mcp",
-      "binaries/memivy-embedding",
       "binaries/memivy-speech"
     ],
     "macOS": {

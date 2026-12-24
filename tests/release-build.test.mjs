@@ -30,7 +30,7 @@ function fixture(t) {
 const supported=process.platform==='darwin'&&process.arch==='arm64';
 function releaseBuildFixture(t,{entitlement='<true/>',tamper=false}={}) {
   const f=fixture(t);
-  f.command('cargo',`console.log(JSON.stringify({target_directory:process.env.CARGO_TARGET_DIR,packages:[{name:'memivy',version:'0.1.0'},{name:'memivy-core',version:'0.1.0'},{name:'memivy-speech',version:'0.1.0'},{name:'memivy-mcp',version:'0.1.0'},{name:'memivy-embedding',version:'0.1.0'}]}));`);
+  f.command('cargo',`console.log(JSON.stringify({target_directory:process.env.CARGO_TARGET_DIR,packages:[{name:'memivy',version:'0.1.0'},{name:'memivy-core',version:'0.1.0'},{name:'memivy-speech',version:'0.1.0'},{name:'memivy-mcp',version:'0.1.0'}]}));`);
   f.command('npm',`
     const fs=require('fs'),p=require('path'),{spawnSync}=require('child_process');
     const args=process.argv.slice(2),i=args.indexOf('--target');
@@ -72,7 +72,7 @@ test('release sidecars share one Cargo build and the app target with a custom di
   assert.equal(calls.length,1,'sidecars must share a single dependency graph');
   assert.equal(calls[0][calls[0].indexOf('--target')+1],'aarch64-apple-darwin');
   assert(calls[0].includes('--release'));
-  for(const name of ['memivy-mcp','memivy-embedding','memivy-speech']) {
+  for(const name of ['memivy-mcp','memivy-speech']) {
     assert.equal(readFileSync(path.join(f.root,`src-tauri/binaries/${name}-aarch64-apple-darwin`),'utf8'),'FRESH '+name);
   }
 });
@@ -81,7 +81,7 @@ test('development helpers are built beside the default Cargo debug app', {skip:!
   const result=f.run('prepare-mcp.mjs',['--debug']);assert.equal(result.status,0,result.stderr);
   const args=JSON.parse(readFileSync(path.join(f.root,'cargo-calls.jsonl'),'utf8').trim());
   assert(!args.includes('--target'));assert(!args.includes('--release'));
-  for(const name of ['memivy-mcp','memivy-embedding','memivy-speech']) {
+  for(const name of ['memivy-mcp','memivy-speech']) {
     assert.equal(readFileSync(path.join(f.target,'debug',name),'utf8'),'FRESH '+name);
   }
 });
@@ -118,14 +118,14 @@ test('a successful Cargo exit without an executable cannot reuse a stale MCP', {
   const result=f.run('prepare-mcp.mjs');assert.notEqual(result.status,0);
   assert(!existsSync(path.join(f.root,'src-tauri/binaries/memivy-mcp-aarch64-apple-darwin')));
 });
-for (const fault of [{missing:'memivy-embedding'}, {wrongArch:'memivy-speech'}]) {
+for (const fault of [{missing:'memivy-mcp'}, {wrongArch:'memivy-speech'}]) {
   test(`invalid batch preserves staged sidecars: ${JSON.stringify(fault)}`, {skip:!supported}, t=>{
     const f=fixture(t);sidecarCargo(f,fault);
-    for(const name of ['memivy-mcp','memivy-embedding','memivy-speech']) {
+    for(const name of ['memivy-mcp','memivy-speech']) {
       f.put(`src-tauri/binaries/${name}-aarch64-apple-darwin`,'PREVIOUS '+name);
     }
     const result=f.run('prepare-mcp.mjs');assert.notEqual(result.status,0);
-    for(const name of ['memivy-mcp','memivy-embedding','memivy-speech']) {
+    for(const name of ['memivy-mcp','memivy-speech']) {
       assert.equal(readFileSync(path.join(f.root,`src-tauri/binaries/${name}-aarch64-apple-darwin`),'utf8'),'PREVIOUS '+name);
     }
   });

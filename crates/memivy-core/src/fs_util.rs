@@ -101,12 +101,12 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Non-blocking exclusive lock inside `root` (preserves legacy `embedding::lock` contract).
+/// Non-blocking exclusive lock inside `root`.
 pub fn lock(root: &Path, name: &str) -> std::result::Result<File, String> {
     private_dir(root)?;
     let path = root.join(name);
     if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
-        return Err("embedding_busy".into());
+        return Err("busy".into());
     }
     let file = OpenOptions::new()
         .read(true)
@@ -116,7 +116,7 @@ pub fn lock(root: &Path, name: &str) -> std::result::Result<File, String> {
         .mode(0o600)
         .open(path)
         .map_err(|_| "model_cache_io".to_string())?;
-    file.try_lock().map_err(|_| "embedding_busy".to_string())?;
+    file.try_lock().map_err(|_| "busy".to_string())?;
     Ok(file)
 }
 
@@ -163,10 +163,10 @@ pub enum LockError {
     Io(io::Error),
 }
 
-/// Atomically serialize `value` as JSON and replace `path` (legacy string-error signature).
+/// Atomically serialize `value` as private (`0o600`) JSON and replace `path`.
 pub fn write_json(path: &Path, value: &impl Serialize) -> std::result::Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|_| "model_cache_io".to_string())?;
-    write_atomic(path, &bytes, None).map_err(|_| "model_cache_io".to_string())
+    write_atomic(path, &bytes, Some(0o600)).map_err(|_| "model_cache_io".to_string())
 }
 
 /// Atomically serialize `value` as pretty JSON and replace `path` with optional POSIX mode.

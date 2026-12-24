@@ -1,6 +1,6 @@
 use memivy_core::{
-    memory::*,
     model::{self, Message, ModelConfig, ProbeError, Provider, tools},
+    vault::{Authorship, CaptureRawRequest, RawOrigin, VaultStore, WikiListQuery},
 };
 use serde_json::{Value, json};
 use std::{
@@ -401,19 +401,27 @@ async fn all_protocols_accept_complete_calls_and_reject_truncated_calls() {
 async fn explicit_refusals_cannot_commit_accompanying_tool_calls() {
     for provider in [Provider::OpenaiCompatible, Provider::OpenaiResponses] {
         let dir = tempfile::tempdir().unwrap();
-        let store = MemoryStore::open(dir.path()).unwrap();
+        let store = VaultStore::open(
+            dir.path().join("app"),
+            Some(&dir.path().join("vault")),
+            true,
+        )
+        .unwrap();
         let raw = store
-            .capture(&CaptureRequest {
-                request_id: uuid::Uuid::new_v4().to_string(),
+            .capture_raw(&CaptureRawRequest {
+                request_id: Some(uuid::Uuid::new_v4().to_string()),
                 text: "Keep the original text.".into(),
-                origin: Origin::User {
-                    app: "refusal fixture".into(),
-                    project: None,
-                    uri: None,
-                },
+                origin: RawOrigin::User,
+                source_app: "refusal fixture".into(),
+                authorship: Authorship::User,
+                project: None,
+                session_uri: None,
+                file_name: None,
+                title: None,
+                context: None,
             })
             .unwrap();
-        let args = json!({"destination":{"kind":"new"},"title":"Original","parts":[{"text":"Keep the original text.","sources":[{"source_id":raw.capture_id,"quote":"Keep the original text."}]}]});
+        let args = json!({"summary":"Original","ops":[{"op":"create","title":"Original","body":"Keep the original text."}]});
         let (config, _, server) = fixture(provider, 1, true, move |_| {
             let refusal = match provider {
                 Provider::OpenaiCompatible => {
@@ -427,7 +435,7 @@ async fn explicit_refusals_cannot_commit_accompanying_tool_calls() {
                 + &reply(
                     provider,
                     true,
-                    Some(("write_memory", args.clone())),
+                    Some(("wiki_apply_ingest", args.clone())),
                     "",
                     false,
                 )
@@ -440,16 +448,8 @@ async fn explicit_refusals_cannot_commit_accompanying_tool_calls() {
             ProbeError::InvalidResponse
         );
         server.join().unwrap();
-        let db = rusqlite::Connection::open(store.database_path()).unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM memory_versions WHERE memory_id=?",
-                [&raw.memory_id],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            1
-        );
+        assert!(!raw.raw_id.is_empty());
+        assert_eq!(store.list_wiki(&WikiListQuery::default()).unwrap().total, 0);
     }
 }
 

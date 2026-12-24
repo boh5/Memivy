@@ -1,9 +1,9 @@
 //! macOS desktop entry points. Window state is not a second memory store.
 use crate::{
     capture_panel,
-    workspace::{HostResult, Workspace},
+    workspace::{HostResult, UiRecordKey, UiTopic, Workspace},
 };
-use memivy_core::memory::{Conversation, RecordKey};
+use memivy_core::vault::{Result as VaultResult, VaultError};
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_foundation::{MainThreadMarker, NSRect, NSSize};
 use serde::{Deserialize, Serialize};
@@ -83,7 +83,7 @@ pub struct Desktop {
 }
 struct State {
     sequence: u64,
-    topic: Option<Conversation>,
+    topic: Option<UiTopic>,
     configured: bool,
     prefs: Preferences,
     expanded: bool,
@@ -98,6 +98,7 @@ struct State {
     next_quit: u64,
     shortcut_down: bool,
     receipt: Option<u64>,
+    receipt_pending: bool,
     next_receipt: u64,
     receipt_on_right: bool,
     handoff: Option<u64>,
@@ -112,16 +113,17 @@ pub struct Snapshot {
     pub visible: bool,
     pub shortcut: String,
     pub configured: bool,
-    pub topic: Option<Conversation>,
+    pub topic: Option<UiTopic>,
     pub source_app: String,
     pub last_memory: Option<String>,
     pub error: Option<String>,
     pub ready_ms: Option<u128>,
     pub receipt: bool,
+    pub receipt_pending: bool,
     pub receipt_on_right: bool,
 }
 impl Desktop {
-    fn remember_topic(&self, topic: Conversation) -> bool {
+    fn remember_topic(&self, topic: UiTopic) -> bool {
         let mut state = self.inner.lock().unwrap();
         let enter_discussion = state.expanded && state.prefs.topic_id.is_none();
         state.prefs.topic_id = Some(topic.id.clone());
@@ -133,7 +135,7 @@ impl Desktop {
         }
         enter_discussion
     }
-    fn refresh_topic_title(&self, topic: &Conversation) -> bool {
+    fn refresh_topic_title(&self, topic: &UiTopic) -> bool {
         let mut state = self.inner.lock().unwrap();
         let Some(current) = state
             .topic
@@ -186,6 +188,7 @@ impl Desktop {
                 next_quit: 0,
                 shortcut_down: false,
                 receipt: None,
+                receipt_pending: false,
                 next_receipt: 0,
                 receipt_on_right: false,
                 handoff: None,
@@ -289,6 +292,7 @@ fn snapshot(app: &tauri::AppHandle) -> Snapshot {
         error: s.error.clone(),
         ready_ms: s.ready_ms,
         receipt: s.receipt.is_some(),
+        receipt_pending: s.receipt_pending,
         receipt_on_right: s.receipt_on_right,
     };
     diagnostic("snapshot_ms", started.elapsed().as_millis());
@@ -299,7 +303,7 @@ fn snapshot(app: &tauri::AppHandle) -> Snapshot {
 struct DesktopContext {
     topic_id: Option<String>,
     previous_title: Option<String>,
-    topic: Option<memivy_core::memory::Result<Conversation>>,
+    topic: Option<VaultResult<UiTopic>>,
     configured: bool,
 }
 fn read_context(app: &tauri::AppHandle) -> DesktopContext {
@@ -311,9 +315,10 @@ fn read_context(app: &tauri::AppHandle) -> DesktopContext {
             state.topic.as_ref().map(|topic| topic.title.clone()),
         )
     };
+    let store = app.state::<Workspace>().store();
     let topic = topic_id
         .as_ref()
-        .map(|id| app.state::<Workspace>().store.conversation(id));
+        .map(|id| crate::workspace::load_topic(&store, id));
     let configured = crate::workspace::model_available(&app.state::<Workspace>());
     DesktopContext {
         topic_id,
@@ -343,24 +348,42 @@ fn apply_context(desktop: &Desktop, context: DesktopContext) {
                 state.topic = Some(value);
             }
             None => state.topic = None,
-            Some(Err(memivy_core::memory::DataError::Unavailable)) => {
+            Some(Err(VaultError::Unavailable)) => {
                 state.topic = None;
                 state.prefs.topic_id = None;
                 if let Err(error) = desktop.persist(&state.prefs) {
                     state.error = Some(error.to_string());
                 }
             }
-            Some(Err(error)) => state.error = Some(error.to_string()),
+            Some(Err(error)) => {
+                state.error = Some(crate::errors::HostError::from(error).to_string())
+            }
         }
     }
 }
 fn publish(app: &tauri::AppHandle) {
     let _ = app.emit("desktop-state", snapshot(app));
 }
-pub fn refresh_topic_title(app: &tauri::AppHandle, topic: &Conversation) {
+pub fn refresh_topic_title(app: &tauri::AppHandle, topic: &UiTopic) {
     if app.state::<Desktop>().refresh_topic_title(topic) {
         publish(app);
     }
+}
+pub fn reset_topic_on_vault_switch(app: &tauri::AppHandle) {
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let desktop = h.state::<Desktop>();
+        {
+            let mut state = desktop.inner.lock().unwrap();
+            state.topic = None;
+            state.prefs.topic_id = None;
+            state.prefs.last_memory = None;
+            state.receipt = None;
+            state.receipt_pending = false;
+            let _ = desktop.persist(&state.prefs);
+        }
+        publish(&h);
+    });
 }
 // Main thread only. AppKit screen and panel frames are logical points in one
 // global coordinate space, independent of each screen's backing scale.
@@ -454,19 +477,15 @@ pub fn open(app: &tauri::AppHandle, at_cursor: bool) -> HostResult<()> {
         was_expanded = s.expanded;
         if !was_expanded {
             s.previous_pid = front.as_ref().map(|p| p.processIdentifier());
-            if app
-                .state::<Workspace>()
-                .store
-                .workspace_draft(
-                    s.prefs
-                        .topic_id
-                        .as_ref()
-                        .map(|id| format!("discussion:{id}"))
-                        .as_deref()
-                        .unwrap_or("quick_input"),
-                )
+            let store = app.state::<Workspace>().store();
+            let draft_key = s
+                .prefs
+                .topic_id
+                .as_ref()
+                .map(|id| format!("discussion:{id}"))
+                .unwrap_or_else(|| "quick_input".into());
+            if crate::workspace::read_draft_body_empty(&store, &draft_key)
                 .map_err(crate::errors::HostError::from)?
-                .is_none_or(|d| d.body.is_empty())
             {
                 s.prefs.source_app = front
                     .as_ref()
@@ -631,11 +650,7 @@ pub(crate) fn set_error(app: &tauri::AppHandle, error: String) {
 }
 pub(crate) use menu::update_menu;
 pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let path = app
-        .state::<Workspace>()
-        .store
-        .database_path()
-        .with_file_name("desktop.json");
+    let path = app.state::<Workspace>().app_dir.join("desktop.json");
     let development = app.config().identifier == crate::storage::DEVELOPMENT_IDENTIFIER;
     let fresh = !path.exists();
     let desktop = Desktop::new(path);
@@ -714,11 +729,9 @@ fn change(app: &tauri::AppHandle, patch: Patch) -> HostResult<()> {
         p.pinned = v;
     }
     if let Some(id) = patch.topic_id {
-        let topic = app
-            .state::<Workspace>()
-            .store
-            .conversation(&id)
-            .map_err(crate::errors::HostError::from)?;
+        let store = app.state::<Workspace>().store();
+        let topic =
+            crate::workspace::load_topic(&store, &id).map_err(crate::errors::HostError::from)?;
         next_topic = Some(Some(topic));
         p.topic_id = Some(id);
     }
@@ -946,7 +959,7 @@ pub async fn desktop_ready(
     })
     .await
 }
-pub(crate) async fn remember_topic(app: &tauri::AppHandle, topic: &Conversation) -> HostResult<()> {
+pub(crate) async fn remember_topic(app: &tauri::AppHandle, topic: &UiTopic) -> HostResult<()> {
     let topic = topic.clone();
     on_main(app, move |app| {
         let desktop = app.state::<Desktop>();
@@ -965,7 +978,8 @@ pub(crate) async fn remember_topic(app: &tauri::AppHandle, topic: &Conversation)
 pub(crate) async fn record_completed(
     app: &tauri::AppHandle,
     topic_id: &str,
-    memory_id: String,
+    memory_id: Option<String>,
+    pending: bool,
 ) -> HostResult<()> {
     let topic_id = topic_id.to_owned();
     let accepted = on_main(app, move |h| {
@@ -977,7 +991,10 @@ pub(crate) async fn record_completed(
         state.next_receipt += 1;
         let receipt_id = state.next_receipt;
         state.receipt = Some(receipt_id);
-        state.prefs.last_memory = Some(memory_id);
+        state.receipt_pending = pending;
+        if let Some(mem) = memory_id {
+            state.prefs.last_memory = Some(mem);
+        }
         if let Err(error) = desktop.persist(&state.prefs) {
             state.error = Some(error.to_string());
         }
@@ -1001,6 +1018,7 @@ pub(crate) async fn record_completed(
                     return Ok(());
                 }
                 state.receipt = None;
+                state.receipt_pending = false;
                 let expanded = state.expanded;
                 drop(state);
                 if !expanded && let Err(error) = layout_leaf(&h, Placement::KeepAnchor, false) {
@@ -1017,16 +1035,16 @@ pub(crate) async fn record_completed(
 #[derive(Clone, Serialize)]
 pub struct MainRoute {
     pub generation: u64,
-    pub topic: Option<Conversation>,
+    pub topic: Option<UiTopic>,
     pub quick: bool,
-    pub record: Option<RecordKey>,
+    pub record: Option<UiRecordKey>,
     pub settings: bool,
 }
 #[tauri::command]
 pub async fn desktop_expand(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-    record: Option<RecordKey>,
+    record: Option<UiRecordKey>,
     settings: bool,
 ) -> HostResult<()> {
     let _update_work = crate::updates::work()?;
@@ -1423,15 +1441,21 @@ mod tests {
     #[test]
     fn delayed_context_cleanup_preserves_newer_topic_and_preference_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = memivy_core::memory::MemoryStore::open(dir.path()).unwrap();
+        let store = memivy_core::vault::VaultStore::open(
+            dir.path().join("app"),
+            Some(&dir.path().join("vault")),
+            true,
+        )
+        .unwrap();
         let previous = uuid::Uuid::new_v4().to_string();
-        let next = store
-            .create_conversation(&uuid::Uuid::new_v4().to_string(), "New discussion")
-            .unwrap();
+        let next = UiTopic::from(
+            store
+                .state_db()
+                .create_conversation(&uuid::Uuid::new_v4().to_string(), "New discussion", None)
+                .unwrap(),
+        );
         let path = dir.path().join("desktop.json");
         let desktop = Desktop::new(path.clone());
-        // A background read for the old topic finishes after main-thread changes
-        // have selected another discussion and changed the window preferences.
         {
             let mut state = desktop.inner.lock().unwrap();
             state.prefs.topic_id = Some(next.id.clone());
@@ -1445,7 +1469,7 @@ mod tests {
             DesktopContext {
                 topic_id: Some(previous),
                 previous_title: None,
-                topic: Some(Err(memivy_core::memory::DataError::Unavailable)),
+                topic: Some(Err(VaultError::Unavailable)),
                 configured: true,
             },
         );
@@ -1461,14 +1485,12 @@ mod tests {
             Some(next.id.clone())
         );
 
-        // A current read may remove only its missing topic, retaining the latest
-        // pin and shortcut settings in both memory and the persisted preferences.
         apply_context(
             &desktop,
             DesktopContext {
                 topic_id: Some(next.id),
                 previous_title: Some(next.title),
-                topic: Some(Err(memivy_core::memory::DataError::Unavailable)),
+                topic: Some(Err(VaultError::Unavailable)),
                 configured: true,
             },
         );
@@ -1482,10 +1504,18 @@ mod tests {
     #[test]
     fn first_quick_submission_expands_capture_but_followups_preserve_geometry() {
         let dir = tempfile::tempdir().unwrap();
-        let store = memivy_core::memory::MemoryStore::open(dir.path()).unwrap();
-        let topic = store
-            .create_conversation(&uuid::Uuid::new_v4().to_string(), "Quick discussion")
-            .unwrap();
+        let store = memivy_core::vault::VaultStore::open(
+            dir.path().join("app"),
+            Some(&dir.path().join("vault")),
+            true,
+        )
+        .unwrap();
+        let topic = UiTopic::from(
+            store
+                .state_db()
+                .create_conversation(&uuid::Uuid::new_v4().to_string(), "Quick discussion", None)
+                .unwrap(),
+        );
         let desktop = Desktop::new(dir.path().join("desktop.json"));
         desktop.inner.lock().unwrap().expanded = true;
 
@@ -1504,10 +1534,22 @@ mod tests {
     #[test]
     fn background_quick_submission_does_not_resize_the_collapsed_leaf() {
         let dir = tempfile::tempdir().unwrap();
-        let store = memivy_core::memory::MemoryStore::open(dir.path()).unwrap();
-        let topic = store
-            .create_conversation(&uuid::Uuid::new_v4().to_string(), "Background discussion")
-            .unwrap();
+        let store = memivy_core::vault::VaultStore::open(
+            dir.path().join("app"),
+            Some(&dir.path().join("vault")),
+            true,
+        )
+        .unwrap();
+        let topic = UiTopic::from(
+            store
+                .state_db()
+                .create_conversation(
+                    &uuid::Uuid::new_v4().to_string(),
+                    "Background discussion",
+                    None,
+                )
+                .unwrap(),
+        );
         let desktop = Desktop::new(dir.path().join("desktop.json"));
 
         assert!(!desktop.remember_topic(topic.clone()));
@@ -1519,10 +1561,22 @@ mod tests {
     #[test]
     fn failed_optional_preferences_keep_the_durable_discussion_available_in_memory() {
         let dir = tempfile::tempdir().unwrap();
-        let store = memivy_core::memory::MemoryStore::open(dir.path()).unwrap();
-        let topic = store
-            .create_conversation(&uuid::Uuid::new_v4().to_string(), "Durable discussion")
-            .unwrap();
+        let store = memivy_core::vault::VaultStore::open(
+            dir.path().join("app"),
+            Some(&dir.path().join("vault")),
+            true,
+        )
+        .unwrap();
+        let topic = UiTopic::from(
+            store
+                .state_db()
+                .create_conversation(
+                    &uuid::Uuid::new_v4().to_string(),
+                    "Durable discussion",
+                    None,
+                )
+                .unwrap(),
+        );
         let path = dir.path().join("desktop.json");
         let desktop = Desktop::new(path.clone());
         // Block only this optional preference file, leaving SQLite writable.
@@ -1537,15 +1591,26 @@ mod tests {
             !path.exists(),
             "the failed preference write must not be presented as durable"
         );
-        assert_eq!(store.conversation(&topic.id).unwrap().id, topic.id);
+        assert_eq!(
+            crate::workspace::load_topic(&store, &topic.id).unwrap().id,
+            topic.id
+        );
     }
     #[test]
     fn delayed_context_read_cannot_replace_a_generated_title_for_the_same_topic() {
         let dir = tempfile::tempdir().unwrap();
-        let store = memivy_core::memory::MemoryStore::open(dir.path()).unwrap();
-        let old = store
-            .create_conversation(&uuid::Uuid::new_v4().to_string(), "New discussion")
-            .unwrap();
+        let store = memivy_core::vault::VaultStore::open(
+            dir.path().join("app"),
+            Some(&dir.path().join("vault")),
+            true,
+        )
+        .unwrap();
+        let old = UiTopic::from(
+            store
+                .state_db()
+                .create_conversation(&uuid::Uuid::new_v4().to_string(), "New discussion", None)
+                .unwrap(),
+        );
         let desktop = Desktop::new(dir.path().join("desktop.json"));
         desktop.remember_topic(old.clone());
         let pending = DesktopContext {

@@ -11,7 +11,7 @@ if (process.platform !== 'darwin' || process.arch !== 'arm64' ||
   throw new Error('Memivy requires an Apple Silicon Mac.');
 }
 const debug = process.argv.includes('--debug') || process.env.TAURI_ENV_DEBUG === 'true';
-const names = ['memivy-mcp', 'memivy-embedding', 'memivy-speech'];
+const names = ['memivy-mcp', 'memivy-speech'];
 // One dependency graph lets Cargo share features and schedule independent crates.
 const args = ['build', '--bins', '--locked', '--offline', '--message-format=json-render-diagnostics',
   ...names.flatMap(name => ['-p', name])];

@@ -143,12 +143,10 @@ mod tests {
         assert!(transcript("<asr_text>hello<|im_end|>").is_err());
     }
     #[test]
-    fn speech_and_embedding_share_the_product_cache() {
+    fn speech_uses_the_product_model_cache() {
         assert_eq!(
             SpeechCache::for_user().unwrap().root,
-            crate::embedding::cache::HfModelCache::for_user()
-                .unwrap()
-                .root
+            crate::model_cache::model_cache_root().unwrap()
         );
     }
     #[test]

@@ -1529,3 +1529,51 @@ fn critic_regressions_trash_undo_backup_vault_id_2pc_io_error_dataless_watcher_a
     assert!(meta_sync.changed_meta);
     assert!(meta_sync.wiki_metadata_changed);
 }
+
+#[test]
+fn qa_isolated_app_dir_preserves_production_default_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let prod_app = home.join("Library/Application Support/com.memivy.app");
+    let prod_upper = home.join("Library/Application Support/COM.MEMIVY.APP");
+    let custom_qa = dir.path().join("qa-isolated");
+    fs::create_dir_all(&prod_app).unwrap();
+    fs::create_dir_all(&custom_qa).unwrap();
+
+    // Even when MEMIVY_DATA_DIR is explicitly set to the standard production app dir,
+    // qa_isolated must stay false so default Vault resolves to ~/Memivy (matching Memivy.app).
+    assert!(!layout::is_qa_isolated_with_override(
+        true, &prod_app, &home
+    ));
+    assert!(!layout::is_qa_isolated_with_override(
+        true,
+        &prod_upper,
+        &home
+    ));
+    assert_eq!(
+        default_vault_root(
+            &prod_app,
+            &home,
+            false,
+            layout::is_qa_isolated_with_override(true, &prod_app, &home)
+        ),
+        home.join("Memivy")
+    );
+
+    // Any non-production override stays isolated under <app_dir>/vault.
+    assert!(layout::is_qa_isolated_with_override(
+        true, &custom_qa, &home
+    ));
+    assert_eq!(
+        default_vault_root(
+            &custom_qa,
+            &home,
+            false,
+            layout::is_qa_isolated_with_override(true, &custom_qa, &home)
+        ),
+        custom_qa.join("vault")
+    );
+    assert!(!layout::is_qa_isolated_with_override(
+        false, &custom_qa, &home
+    ));
+}

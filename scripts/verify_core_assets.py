@@ -121,37 +121,24 @@ def main():
         if not args.models_only:
             build.extend(['--example', 'memory_probe', '-p', 'memivy-mcp', '--bin', 'memivy-mcp'])
             names.extend(['memory_probe', 'memivy-mcp'])
-        if config:
-            for name in ['discussion_probe']:
-                build.extend(['--example', name])
-                names.append(name)
-        run('harness-build', build)
-        artifacts = {}
-        for line in (out/'harness-build.log').read_text().splitlines():
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if row.get('reason') == 'compiler-artifact' and row.get('executable'):
-                artifacts[row['target']['name']] = Path(row['executable'])
-        for name in names:
-            assert name in artifacts and artifacts[name].is_file(), f'missing current build artifact: {name}'
-        if not args.models_only:
+        if names:
+            run('harness-build', build)
+            artifacts = {}
+            for line in (out/'harness-build.log').read_text().splitlines():
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if row.get('reason') == 'compiler-artifact' and row.get('executable'):
+                    artifacts[row['target']['name']] = Path(row['executable'])
+            for name in names:
+                assert name in artifacts and artifacts[name].is_file(), f'missing current build artifact: {name}'
             env['MEMIVY_TEST_PROBE'] = str(artifacts['memory_probe'])
             for script in ['verify_memory_store', 'verify_core_faults']:
                 run(script, [sys.executable, ROOT/f'scripts/{script}.py'])
             run('verify_mcp', [sys.executable, ROOT/'scripts/verify_mcp.py', '--binary', artifacts['memivy-mcp']])
         if config:
-            for name in ['discussion_probe']:
-                run(name, [artifacts[name], config, out/name], timeout=3600, required=False, stream=False)
-            report['model_evaluation'] = 'completed' if all(s['exit_code'] == 0 for s in report['stages'] if s['name'] in ['discussion_probe']) else 'has_failures'
-            # Only inspect the key for leak detection; never print or persist it.
-            key = json.loads(config.read_text()).get('api_key')
-            if key:
-                leaks = [str(p.relative_to(out)) for p in out.rglob('*') if p.is_file() and key.encode() in p.read_bytes()]
-                report['credential_scan'] = {'passed': not leaks, 'files_with_match': leaks}
-                if leaks:
-                    raise RuntimeError('credential scan failed; keep this run private')
+            report['model_evaluation'] = 'not_run'
     except Exception as error:
         report['error'] = type(error).__name__ + ': ' + str(error)
         report['status'] = 'failed'

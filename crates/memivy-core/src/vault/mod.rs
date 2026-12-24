@@ -96,7 +96,7 @@ impl VaultStore {
         let app_dir = fs::canonicalize(app_dir_raw)?;
 
         let home = dirs::home_dir().ok_or(VaultError::InvalidVaultPath)?;
-        let qa_isolated = std::env::var_os("MEMIVY_DATA_DIR").is_some();
+        let qa_isolated = layout::is_qa_isolated_app_dir(&app_dir, &home);
         let chosen = match vault_root_override {
             Some(path) => path.to_path_buf(),
             None => match VaultConfig::read(&app_dir)? {

@@ -1,10 +1,11 @@
-//! Per-capability model settings. Secrets never enter the memory database.
+//! Per-capability model settings (LLM and Voice). Secrets never enter the vault or database.
 use crate::{
-    embedding,
+    fs_util::{lock, write_json},
     model::{ModelConfig, OutputTokenParameter},
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     ConfigurationRead,
@@ -15,7 +16,6 @@ pub enum Error {
     ConfigurationTooLarge,
     LocalBinding,
     ModelRequired,
-    DimensionsRequired,
     Endpoint,
     Network,
     Authentication,
@@ -24,9 +24,9 @@ pub enum Error {
     ResponseTooLarge,
     InvalidResponse,
     InputInvalid,
-    DimensionsMismatch,
     AudioInvalid,
 }
+
 impl Error {
     pub const fn code(self) -> &'static str {
         match self {
@@ -38,7 +38,6 @@ impl Error {
             Self::ConfigurationTooLarge => "model_configuration_too_large",
             Self::LocalBinding => "model_local_binding",
             Self::ModelRequired => "model_required",
-            Self::DimensionsRequired => "model_dimensions_required",
             Self::Endpoint => "model_endpoint",
             Self::Network => "model_network",
             Self::Authentication => "model_authentication",
@@ -47,22 +46,25 @@ impl Error {
             Self::ResponseTooLarge => "model_too_large",
             Self::InvalidResponse => "model_invalid_response",
             Self::InputInvalid => "model_input_invalid",
-            Self::DimensionsMismatch => "model_dimensions_mismatch",
             Self::AudioInvalid => "voice_audio_invalid",
         }
     }
 }
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.code())
     }
 }
+
 impl std::error::Error for Error {}
+
 impl From<Error> for String {
     fn from(value: Error) -> Self {
         value.code().into()
     }
 }
+
 impl From<crate::model::ProbeError> for Error {
     fn from(value: crate::model::ProbeError) -> Self {
         use crate::model::ProbeError;
@@ -80,8 +82,10 @@ impl From<crate::model::ProbeError> for Error {
         }
     }
 }
+
 pub type Result<T> = std::result::Result<T, Error>;
 const FILE: &str = "models.json";
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -89,6 +93,7 @@ pub enum Source {
     Local,
     Service,
 }
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Binding {
@@ -98,11 +103,11 @@ pub struct Binding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     pub model: String,
-    pub dimensions: Option<usize>,
     pub disable_reasoning: bool,
     pub max_output_tokens: Option<u32>,
     pub output_token_parameter: OutputTokenParameter,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelSettings {
@@ -110,9 +115,9 @@ pub struct ModelSettings {
     pub format_version: u32,
     pub retained_voice: Option<RetainedVoice>,
     pub llm: Option<Binding>,
-    pub embedding: Binding,
     pub voice: Binding,
 }
+
 impl Default for ModelSettings {
     fn default() -> Self {
         Self {
@@ -120,16 +125,17 @@ impl Default for ModelSettings {
             format_version: 2,
             retained_voice: None,
             llm: None,
-            embedding: Binding::default(),
             voice: Binding::default(),
         }
     }
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RetainedVoice {
     pub session_id: String,
     pub config: ModelConfig,
 }
+
 impl Binding {
     pub fn model_config(&self) -> Result<ModelConfig> {
         if self.source != Source::Service {
@@ -148,23 +154,25 @@ impl Binding {
         Ok(model)
     }
 }
+
 impl ModelSettings {
     pub fn exists(root: &Path) -> bool {
         root.join(FILE).exists()
     }
+
     pub fn read(root: &Path) -> Result<Self> {
         let (settings, migration) = Self::read_file(root)?;
         if migration != Some(true) {
             return Ok(settings);
         }
-        let _lock = embedding::lock(root, "models.lock").map_err(|_| Error::ConfigurationLock)?;
+        let _lock = lock(root, "models.lock").map_err(|_| Error::ConfigurationLock)?;
         let (settings, migration) = Self::read_file(root)?;
         if migration == Some(true) {
-            embedding::write_json(&root.join(FILE), &settings)
-                .map_err(|_| Error::ConfigurationSave)?;
+            write_json(&root.join(FILE), &settings).map_err(|_| Error::ConfigurationSave)?;
         }
         Ok(settings)
     }
+
     fn read_file(root: &Path) -> Result<(Self, Option<bool>)> {
         let p = root.join(FILE);
         if !p.exists() {
@@ -190,6 +198,7 @@ impl ModelSettings {
         settings.validate()?;
         Ok((settings, migration))
     }
+
     pub fn with_legacy(root: &Path, legacy: &Path) -> Result<Self> {
         let mut r = Self::read(root)?;
         if !Self::exists(root) && legacy.exists() {
@@ -203,13 +212,13 @@ impl ModelSettings {
                 disable_reasoning: m.disable_reasoning,
                 max_output_tokens: m.max_output_tokens,
                 output_token_parameter: m.output_token_parameter,
-                ..Binding::default()
             });
         }
         Ok(r)
     }
+
     pub fn save(&mut self, root: &Path, expected: &str) -> Result<()> {
-        let _lock = embedding::lock(root, "models.lock").map_err(|_| Error::ConfigurationLock)?;
+        let _lock = lock(root, "models.lock").map_err(|_| Error::ConfigurationLock)?;
         let (current, migration) = Self::read_file(root)?;
         if migration == Some(false) {
             return Err(Error::ConfigurationInvalid);
@@ -226,51 +235,30 @@ impl ModelSettings {
             return Err(Error::ConfigurationTooLarge);
         }
         self.revision = uuid::Uuid::new_v4().to_string();
-        embedding::write_json(&root.join(FILE), self).map_err(|_| Error::ConfigurationSave)
+        let bytes = serde_json::to_vec(self).map_err(|_| Error::ConfigurationSave)?;
+        crate::fs_util::write_atomic(&root.join(FILE), &bytes, Some(0o600))
+            .map_err(|_| Error::ConfigurationSave)
     }
+
     pub fn llm_config(&self) -> Result<ModelConfig> {
         self.llm
             .as_ref()
             .ok_or(Error::ModelRequired)?
             .model_config()
     }
-    pub fn fingerprint(&self) -> Result<String> {
-        if self.embedding.source == Source::Local {
-            return Ok(embedding::fingerprint());
-        }
-        let m = self.embedding.model_config()?;
-        Ok(embedding::hash(
-            format!(
-                "api-v2:{}:{}:{:?}:nfc-l2-chunk-v1",
-                m.base_url.trim_end_matches('/'),
-                m.model,
-                self.embedding.dimensions
-            )
-            .as_bytes(),
-        ))
-    }
+
     fn validate(&self) -> Result<()> {
-        for b in [self.llm.as_ref(), Some(&self.embedding), Some(&self.voice)]
-            .into_iter()
-            .flatten()
-        {
+        for b in [self.llm.as_ref(), Some(&self.voice)].into_iter().flatten() {
             if b.source == Source::Service {
                 b.model_config()?;
             }
-        }
-        if self.embedding.source == Source::Service
-            && !self
-                .embedding
-                .dimensions
-                .is_some_and(|n| (1..=16384).contains(&n))
-        {
-            return Err(Error::DimensionsRequired);
         }
         if let Some(retained) = &self.retained_voice {
             retained.config.endpoint().map_err(Error::from)?;
         }
         Ok(())
     }
+
     pub fn voice_config(
         &self,
         session_id: &str,
@@ -292,7 +280,7 @@ impl ModelSettings {
     }
 }
 
-/// Import old references at the file boundary before voice can rewrite its
+/// Import old connection references at the file boundary before voice can rewrite its
 /// snapshot. Unreadable optional voice state keeps the old file intact while
 /// active model reads remain available; settings writes must wait for recovery.
 fn import_connections(root: &Path, value: &mut serde_json::Value) -> Result<bool> {
@@ -323,8 +311,11 @@ fn import_connections(root: &Path, value: &mut serde_json::Value) -> Result<bool
             .remove("connection");
         Ok(())
     };
-    for kind in ["llm", "embedding", "voice"] {
+    for kind in ["llm", "voice"] {
         flatten(&mut value[kind])?;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("embedding");
     }
     let voice_import = (|| -> Result<()> {
         let bytes = match fs::read(root.join("voice/session.json")) {
@@ -341,7 +332,6 @@ fn import_connections(root: &Path, value: &mut serde_json::Value) -> Result<bool
                     .map_err(|_| Error::ConfigurationInvalid)?
                     .model_config()?
             } else {
-                // A fresh recording may replace previously unreadable voice state.
                 let active: Binding = serde_json::from_value(value["voice"].clone())
                     .map_err(|_| Error::ConfigurationInvalid)?;
                 if session["binding"]["model"].as_str() != Some(active.model.as_str()) {
@@ -369,6 +359,7 @@ fn import_connections(root: &Path, value: &mut serde_json::Value) -> Result<bool
     value["format_version"] = json!(2);
     Ok(voice_import.is_ok())
 }
+
 /// Shared bounded HTTP transport. Call only from blocking worker threads.
 fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
@@ -378,10 +369,12 @@ fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .build()
         .map_err(|_| Error::Network)
 }
+
 fn endpoint(m: &ModelConfig, path: &str) -> Result<String> {
     m.endpoint().map_err(Error::from)?;
     Ok(format!("{}/{}", m.base_url.trim_end_matches('/'), path))
 }
+
 fn response(r: reqwest::blocking::Response, limit: usize) -> Result<serde_json::Value> {
     if !r.status().is_success() {
         return Err(match r.status().as_u16() {
@@ -399,50 +392,7 @@ fn response(r: reqwest::blocking::Response, limit: usize) -> Result<serde_json::
     }
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
-pub fn embed(
-    m: &ModelConfig,
-    text: &str,
-    dimensions: Option<usize>,
-    timeout: Duration,
-) -> Result<Vec<f32>> {
-    if text.is_empty() || text.chars().count() > 4000 {
-        return Err(Error::InputInvalid);
-    }
-    let mut req = client(timeout)?
-        .post(endpoint(m, "embeddings")?)
-        .json(&serde_json::json!({"model":m.model,"input":[text],"encoding_format":"float"}));
-    if let Some(key) = &m.api_key {
-        req = req.bearer_auth(key)
-    }
-    let value = response(req.send().map_err(|_| Error::Network)?, 1024 * 1024)?;
-    let data = value["data"]
-        .as_array()
-        .filter(|a| a.len() == 1)
-        .ok_or(Error::InvalidResponse)?;
-    if data[0]["index"].as_u64() != Some(0) {
-        return Err(Error::InvalidResponse);
-    }
-    let mut v: Vec<f32> =
-        serde_json::from_value(data[0]["embedding"].clone()).map_err(|_| Error::InvalidResponse)?;
-    if v.is_empty()
-        || v.len() > 16384
-        || dimensions.is_some_and(|n| n != v.len())
-        || v.iter().any(|x| !x.is_finite())
-    {
-        return Err(Error::DimensionsMismatch);
-    }
-    let norm = v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-    if norm <= 0. || !norm.is_finite() {
-        return Err(Error::InvalidResponse);
-    }
-    for x in &mut v {
-        *x = (*x as f64 / norm) as f32
-    }
-    Ok(v)
-}
-pub fn bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
+
 pub fn transcribe(m: &ModelConfig, samples: &[f32]) -> Result<String> {
     if samples.is_empty() || samples.len() > 16000 * 20 || samples.iter().any(|n| !n.is_finite()) {
         return Err(Error::AudioInvalid);

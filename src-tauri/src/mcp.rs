@@ -1,14 +1,14 @@
 use crate::errors::HostError;
 use crate::workspace::{HostResult, Workspace};
+use memivy_core::{vault::locks, vault_mcp::MCP_TOOLS_EXPECTED};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::Ordering,
     time::Duration,
 };
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 fn require_main(window: &tauri::WebviewWindow) -> HostResult<()> {
@@ -18,12 +18,14 @@ fn require_main(window: &tauri::WebviewWindow) -> HostResult<()> {
         Err(HostError::new("main_window_required"))
     }
 }
+
 fn executable() -> Option<PathBuf> {
     // The bundled sidecar is adjacent to the app binary. Development uses the
     // same target directory. Never resolve an executable from a caller's PATH.
     let path = std::env::current_exe().ok()?.parent()?.join("memivy-mcp");
     path.is_file().then_some(path)
 }
+
 #[derive(Serialize)]
 pub(crate) struct McpSettings {
     enabled: bool,
@@ -32,7 +34,7 @@ pub(crate) struct McpSettings {
     setup_prompt: Option<String>,
 }
 
-fn configuration(path: &Path, data: Option<&Path>) -> String {
+fn configuration(path: &Path, data: &Path) -> String {
     serde_json::to_string_pretty(&json!({
         "mcpServers": { "memivy": { "command": path, "args": [], "env": {
             "MEMIVY_DATA_DIR": data
@@ -43,21 +45,21 @@ fn configuration(path: &Path, data: Option<&Path>) -> String {
 
 fn setup_prompt(configuration: &str) -> String {
     format!(
-        r#"Connect this AI agent to Memivy, my personal memory app on this Mac, and set it up to proactively save useful memories in future chats.
+        r#"Connect this AI agent to Memivy, my personal memory app on this Mac, and set it up to proactively save useful memories and read my saved notes in future chats.
 
 Memivy is already installed. Use its bundled stdio server with the configuration below.
 
 1. Find where this agent configures MCP servers. Use user-level settings unless I specify another scope. If the agent only supports a narrower scope, report the available scope and ask before using it. Adapt the JSON to the required format, keeping the command, arguments, and environment values unchanged.
 2. Back up any existing configuration before editing, then add or update only the "memivy" entry. Preserve all other servers and settings. If an existing Memivy entry uses a different executable or memory library, ask me which to keep and wait for my choice before changing the connection or adding the instructions.
 3. Find this agent's active user-level global instruction file or setting. Back up any existing instructions. Add only the Memivy section below, replacing the previous Memivy setup instructions if present, so it loads in future chats across projects. Preserve other user instructions. Memivy supplies its detailed guidance through MCP.
-4. Reload or reconnect in the AI app and refresh any cached tool definitions. Open a fresh session. For user-level setup, verify without relying on project settings. Check that the agent automatically loaded the Memivy instructions and can discover both `memory_capture` and `memory_search`. Verify the instructions from the agent's loaded context, without reading the file on demand or pasting the rule into the chat. From that session, run `memory_search` with `queries: [{{"text":"Memivy setup check","keywords":["Memivy setup check"]}}], limit: 1, since: 0, until: 0`. A successful empty response is enough. Do not create any memories during setup. Memivy's local server check alone does not verify the agent connection.
+4. Reload or reconnect in the AI app and refresh any cached tool definitions. Open a fresh session. For user-level setup, verify without relying on project settings. Check that the agent automatically loaded the Memivy instructions and can discover `memory_capture`, `wiki_index`, `wiki_read`, and `wiki_search`. Verify the instructions from the agent's loaded context, without reading the file on demand or pasting the rule into the chat. From that session, run `wiki_index` with `{{}}`. A successful response is enough. Do not create any memories during setup. Memivy's local server check alone does not verify the agent connection.
 5. Report the tool check and the instruction check separately, naming the files or settings changed, in the language of our conversation. Only report setup complete when both checks pass. If this agent does not support user-level global instructions, report that limitation. If a restart, permission, or manual step is needed, say what is pending and give the exact next step. If access is disabled, ask me to enable it in Memivy under Settings > External access.
 
 Persistent instructions:
 ```markdown
 ## Memivy
 
-Memivy is my external memory. When I share something that may be useful in future chats, look up `memory_capture` if needed and follow its current guidance to decide whether to save it proactively. Use `memory_search` when saved context would help and cite the sources you use. Respect my requests not to save. Only say a memory was saved when the tool confirms it, and tell me if an intended save could not be confirmed.
+Memivy is my external memory. When I share something that may be useful in future chats, look up `memory_capture` if needed and follow its current guidance to decide whether to save it proactively. Use `wiki_index`, `wiki_search`, and `wiki_read` when saved context would help and cite the sources you use. Respect my requests not to save. Only say a memory was saved when the tool confirms it, and tell me if an intended save could not be confirmed.
 ```
 
 Configuration:
@@ -77,9 +79,9 @@ pub(crate) fn mcp_settings(
     let binary = executable();
     let configuration = binary
         .as_deref()
-        .map(|path| configuration(path, state.store.database_path().parent()));
+        .map(|path| configuration(path, &state.app_dir));
     Ok(McpSettings {
-        enabled: state.store.mcp_enabled(),
+        enabled: locks::mcp_enabled(&state.app_dir),
         executable_available: binary.is_some(),
         setup_prompt: configuration.as_deref().map(setup_prompt),
         configuration,
@@ -102,9 +104,9 @@ pub(crate) async fn mcp_copy_setup(
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
     let binary = executable().ok_or(HostError::new("mcp_missing"))?;
-    let configuration = configuration(&binary, state.store.database_path().parent());
+    let configuration = configuration(&binary, &state.app_dir);
     let text = match kind {
-        McpCopyKind::Prompt if !state.store.mcp_enabled() => {
+        McpCopyKind::Prompt if !locks::mcp_enabled(&state.app_dir) => {
             return Err(HostError::new("mcp_disabled"));
         }
         McpCopyKind::Prompt => setup_prompt(&configuration),
@@ -121,12 +123,13 @@ pub(crate) async fn mcp_set_enabled(
 ) -> HostResult<()> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
-    let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || store.set_mcp_enabled(enabled))
+    let app_dir = state.app_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || locks::set_mcp_enabled(&app_dir, enabled))
         .await
         .map_err(|_| HostError::new("mcp_settings_failed"))?
         .map_err(HostError::from)
 }
+
 #[derive(Debug, Serialize)]
 pub(crate) struct McpDiagnostic {
     pub(crate) server_version: String,
@@ -135,6 +138,7 @@ pub(crate) struct McpDiagnostic {
     pub(crate) enabled: bool,
     pub(crate) scope: &'static str,
 }
+
 async fn response(
     reader: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     id: i64,
@@ -160,6 +164,7 @@ async fn response(
     }
     Err(HostError::new("mcp_invalid_response"))
 }
+
 pub(crate) async fn diagnose(
     binary: PathBuf,
     data: PathBuf,
@@ -174,29 +179,60 @@ pub(crate) async fn diagnose(
         .spawn()
         .map_err(|_| HostError::new("mcp_start_failed"))?;
     let checked = tokio::time::timeout(Duration::from_secs(8), async {
-        let mut input = child.stdin.take().ok_or(HostError::new("mcp_diagnostic_failed"))?;
-        let mut output = tokio::io::BufReader::new(child.stdout.take().ok_or(HostError::new("mcp_diagnostic_failed"))?);
-        input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"memivy-local-check\",\"version\":\"0.1.0\"}}}\n").await.map_err(|_| HostError::new("mcp_diagnostic_failed"))?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or(HostError::new("mcp_diagnostic_failed"))?;
+        let mut output = tokio::io::BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or(HostError::new("mcp_diagnostic_failed"))?,
+        );
+        input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"memivy-local-check\",\"version\":\"0.1.0\"}}}\n")
+            .await
+            .map_err(|_| HostError::new("mcp_diagnostic_failed"))?;
         let info = response(&mut output, 1).await?;
-        if info["serverInfo"]["name"] != "memivy" || info["serverInfo"]["version"] != env!("CARGO_PKG_VERSION") {
+        if info["serverInfo"]["name"] != "memivy"
+            || info["serverInfo"]["version"] != env!("CARGO_PKG_VERSION")
+        {
             return Err(HostError::new("mcp_version_mismatch"));
         }
-        input.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n").await.map_err(|_| HostError::new("mcp_diagnostic_failed"))?;
+        input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .map_err(|_| HostError::new("mcp_diagnostic_failed"))?;
         let list = response(&mut output, 2).await?;
-        let mut tools: Vec<String> = list["tools"].as_array().ok_or(HostError::new("mcp_invalid_response"))?.iter()
-            .map(|t| t["name"].as_str().unwrap_or_default().to_string()).collect();
+        let mut tools: Vec<String> = list["tools"]
+            .as_array()
+            .ok_or(HostError::new("mcp_invalid_response"))?
+            .iter()
+            .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+            .collect();
         tools.sort();
-        if tools != ["memory_capture", "memory_search"] { return Err(HostError::new("mcp_tools_mismatch")); }
+        if tools != MCP_TOOLS_EXPECTED {
+            return Err(HostError::new("mcp_tools_mismatch"));
+        }
         Ok(McpDiagnostic {
             server_version: env!("CARGO_PKG_VERSION").into(),
-            protocol_version: info["protocolVersion"].as_str().ok_or(HostError::new("mcp_invalid_response"))?.into(),
-            tools, enabled, scope: "local_stdio_only",
+            protocol_version: info["protocolVersion"]
+                .as_str()
+                .ok_or(HostError::new("mcp_invalid_response"))?
+                .into(),
+            tools,
+            enabled,
+            scope: "local_stdio_only",
         })
-    }).await.map_err(|_| HostError::new("mcp_timeout")).and_then(|r| r);
+    })
+    .await
+    .map_err(|_| HostError::new("mcp_timeout"))
+    .and_then(|r| r);
     let _ = child.kill().await;
     let _ = child.wait().await;
     checked
 }
+
 #[tauri::command]
 pub(crate) async fn mcp_diagnose(
     window: tauri::WebviewWindow,
@@ -205,36 +241,8 @@ pub(crate) async fn mcp_diagnose(
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
     let binary = executable().ok_or(HostError::new("mcp_missing"))?;
-    let root = state
-        .store
-        .database_path()
-        .parent()
-        .ok_or(HostError::new("io"))?
-        .to_path_buf();
-    diagnose(binary, root, state.store.mcp_enabled()).await
-}
-
-pub(crate) fn watch_library(app: tauri::AppHandle) {
-    let store = app.state::<Workspace>().store.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut watcher = None;
-        while !app.state::<Workspace>().exiting.load(Ordering::Relaxed) {
-            // Independent of the generative model configuration.
-            if watcher.is_none() {
-                watcher = store.change_watcher().ok();
-            }
-            if let Some(watch) = watcher.as_mut() {
-                match watch.changed() {
-                    Ok(true) => {
-                        let _ = app.emit("resources-changed", ());
-                    }
-                    Ok(false) => (),
-                    Err(_) => watcher = None,
-                }
-            }
-            std::thread::sleep(Duration::from_millis(750));
-        }
-    });
+    let enabled = locks::mcp_enabled(&state.app_dir);
+    diagnose(binary, state.app_dir.clone(), enabled).await
 }
 
 #[cfg(test)]
@@ -245,7 +253,7 @@ mod tests {
     fn setup_prompt_embeds_the_exact_library_configuration() {
         let executable = "/Users/test/Applications/Memory 测试.app/Contents/MacOS/memivy-mcp";
         let library = "/private/tmp/memivy test/记忆库";
-        let config = configuration(Path::new(executable), Some(Path::new(library)));
+        let config = configuration(Path::new(executable), Path::new(library));
         let prompt = setup_prompt(&config);
         let embedded = prompt
             .split_once("```json\n")
@@ -261,8 +269,9 @@ mod tests {
                 } } }
             })
         );
-        assert!(prompt.contains("memory_capture"));
-        assert!(prompt.contains("memory_search"));
+        for tool in MCP_TOOLS_EXPECTED {
+            assert!(prompt.contains(tool), "missing tool {tool}");
+        }
         assert!(prompt.contains("Preserve all other servers and settings"));
         assert!(prompt.contains("user-level global instructions"));
         assert!(prompt.contains("Only report setup complete when both checks pass"));

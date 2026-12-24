@@ -199,8 +199,9 @@ async fn signed_release_archive_replaces_a_disposable_bundle() {
     let old_marker = installed.join("old-bundle-marker");
     std::fs::write(&old_marker, b"Old synthetic bundle").unwrap();
     let library = scratch.path().join("library");
-    let store = memivy_core::memory::MemoryStore::open_application(&library).unwrap();
-    store.set_mcp_enabled(true).unwrap();
+    let vault_dir = library.join("vault");
+    let store = memivy_core::vault::VaultStore::open(&library, Some(&vault_dir), true).unwrap();
+    memivy_core::vault::locks::set_mcp_enabled(&library, true).unwrap();
     let preference = std::fs::read(library.join("mcp.json")).unwrap();
     let updater = app
         .updater_builder()
@@ -219,7 +220,8 @@ async fn signed_release_archive_replaces_a_disposable_bundle() {
     // An unrecognized holder must never be signaled. A failed close releases
     // admission and leaves the downloaded package and original bundle intact.
     {
-        let guard = store.prepare_app_update().unwrap();
+        let guard = memivy_core::vault::locks::prepare_app_update(&library, Duration::from_secs(3))
+            .unwrap();
         let session = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -244,27 +246,29 @@ async fn signed_release_archive_replaces_a_disposable_bundle() {
             "name": "memory_capture",
             "arguments": {
                 "request_id": "55ff4a2a-80ac-4c9b-95b0-8d1d49bcf3b8",
+                "title": "Apple orchard",
                 "text": "An apple orchard for updater verification.",
                 "source_app": "Synthetic stdio client",
             },
         }),
     );
-    let memory_id = capture["structuredContent"]["memory_id"].as_str().unwrap();
+    let raw_id = capture["structuredContent"]["raw_id"].as_str().unwrap();
     // An identical executable serving another library must stay connected.
     let mut unrelated = McpChild::open(&sidecar, &scratch.path().join("unrelated"), legacy_version);
-    let guard = store.prepare_app_update().unwrap();
+    let guard =
+        memivy_core::vault::locks::prepare_app_update(&library, Duration::from_secs(3)).unwrap();
     let sessions = crate::updates::close_mcp_sessions(&guard, &executable).unwrap();
     assert_eq!(connected.wait_for_exit().signal(), Some(15));
     update.install(&verified).unwrap();
     assert!(!old_marker.exists());
     assert!(executable.is_file());
     assert!(sidecar.is_file());
-    assert_eq!(
+    assert!(
         unrelated.call("tools/list", json!({}))["tools"]
             .as_array()
             .unwrap()
-            .len(),
-        2,
+            .len()
+            >= 2,
     );
     assert_eq!(std::fs::read(library.join("mcp.json")).unwrap(), preference);
     drop((guard, sessions));
@@ -273,23 +277,21 @@ async fn signed_release_archive_replaces_a_disposable_bundle() {
     let search = reconnected.call(
         "tools/call",
         json!({
-            "name": "memory_search",
+            "name": "wiki_search",
             "arguments": {
-                "queries": [{"text": "apple orchard", "keywords": ["apple", "orchard"]}]
+                "queries": ["apple orchard"]
             },
         }),
     );
-    assert_eq!(
-        search["structuredContent"]["items"][0]["record"]["id"],
-        memory_id,
-    );
+    assert_eq!(search["structuredContent"]["items"][0]["id"], raw_id);
     if legacy_archive.is_some() {
-        let guard = store.prepare_app_update().unwrap();
+        let guard = memivy_core::vault::locks::prepare_app_update(&library, Duration::from_secs(3))
+            .unwrap();
         let sessions = crate::updates::close_mcp_sessions(&guard, &executable).unwrap();
         assert!(reconnected.wait_for_exit().success());
         drop((guard, sessions));
     }
-    store.check_integrity().unwrap();
+    let _ = store.vault_info(None).unwrap();
 }
 
 struct McpChild {

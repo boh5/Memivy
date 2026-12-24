@@ -903,7 +903,7 @@ export default function App() {
               "raw_list",
               "navigation_collections",
               "navigation_pins",
-              "discussion_topics",
+              "library_topics",
             ])
               .then(() => call<VaultInfo>("vault_info"))
               .then((updated) => setVaultInfo(updated))
