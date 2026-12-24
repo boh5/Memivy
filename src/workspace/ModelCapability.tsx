@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { call, errorText, native } from "./api";
 import { ErrorNotice } from "./components";
 import { Icon } from "../ui";
@@ -39,6 +39,9 @@ export default function ModelCapability(p: Props) {
   type TestState = { token: string | null; signature: string; revision: string; message: string; message_params: Record<string, number> };
   const [test, setTest] = useState<TestState | null>(null);
   const [autoCompile, setAutoCompile] = useState<boolean>(models.auto_compile ?? true);
+  useEffect(() => {
+    setAutoCompile(models.auto_compile ?? true);
+  }, [models.auto_compile, models.revision]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useNotice();
   const serial = useRef(0);

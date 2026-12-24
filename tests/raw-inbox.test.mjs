@@ -108,22 +108,30 @@ test('RawInbox renders derived statuses, compiles pending items, skips, and neve
   assert.deepEqual(structuredClone(openedMemories), [{ kind: 'memory', id: 'pg_1', rel_path: 'wiki/workspace-style.md' }]);
 });
 
-test('trashing a compiled original warns about referencing pages and supports 8s undo restore', async t => {
+test('trashing a compiled original warns about referencing pages and 8s undo toast expires caches & notifies safely even after unmount', async t => {
   const notices = [];
+  const expired = [];
   const f = workspaceFixture(t, {
     native: true,
-    modules: { './Toast': { notify: (...args) => notices.push(args) } },
+    modules: {
+      './Toast': { notify: (...args) => notices.push(args) },
+      './resources': {
+        useResourceVersion: () => 0,
+        expireQueries: async names => { expired.push(...names); },
+      },
+    },
   });
   const items = makeItems();
   f.overrides.raw_list = async () => ({ items, next_offset: null, pending_count: 1 });
   f.overrides.raw_trash = async () => ({ revision: 42 });
   f.overrides.library_action = async () => ({});
+  let changed = 0;
   const view = f.mount(f.load('src/workspace/RawInbox.tsx').default, {
     configured: true,
     onOpenMemory() {},
     onOpenTopic() {},
     onSettings() {},
-    onChanged() {},
+    onChanged: () => changed++,
   });
   await f.settle();
   f.find(view, n => n.props['data-raw-id'] === 'raw-compiled').props.onClick();
@@ -138,6 +146,11 @@ test('trashing a compiled original warns about referencing pages and supports 8s
   assert.deepEqual(structuredClone(f.calls.find(c => c.name === 'raw_trash').args), { rawId: 'raw-compiled', confirmed: true });
   assert.equal(notices[0][0].key, 'originals.trashedNotice');
   assert.equal(notices[0][3], 8000);
+  const changedBeforeUnmount = changed;
+
+  // Unmount RawInbox before clicking Undo toast (simulating user navigated away)
+  expired.length = 0;
+  f.unmount(view);
   notices[0][2]();
   await f.settle();
   const restore = f.calls.find(c => c.name === 'library_action').args.action;
@@ -145,6 +158,15 @@ test('trashing a compiled original warns about referencing pages and supports 8s
   assert.equal(restore.key.kind, 'raw');
   assert.equal(restore.key.id, 'raw-compiled');
   assert.equal(restore.revision, 42);
+  assert.deepEqual(expired, ['raw_list', 'vault_info', 'library_query']);
+  assert.equal(notices.at(-1)[0].key, 'originals.restoredNotice');
+  assert.equal(changed, changedBeforeUnmount, 'unmounted RawInbox must not invoke local onChanged');
+
+  // If restore fails after unmount, error surfaces via global Toast notify
+  f.overrides.library_action = async () => { throw { code: 'busy' }; };
+  notices[0][2]();
+  await f.settle();
+  assert.equal(notices.at(-1)[0].key, 'originals.undoTrashFailed');
 });
 
 test('Sidebar badge, MemoryList inline pending strip, and Trash Empty action behave cleanly', async t => {

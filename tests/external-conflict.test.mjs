@@ -145,3 +145,82 @@ test('background external edit banner offers one-click refresh', async t => {
   await f.settle();
   assert(f.nodes(view.tree).some(n => n.type === 'Markdown' && n.props.text === 'External body'));
 });
+
+test('relative wiki link resolves canonical page key via library_detail, receipt matches content_sha256, and missingOnDisk saves with expected_version null', async t => {
+  const f = workspaceFixture(t);
+  const Detail = f.load('src/workspace/MemoryDetail.tsx').default;
+  const changedKeys = [];
+  let deleted = false;
+  f.overrides.library_detail = async ({ key }) => {
+    if (key.rel_path === 'wiki/target-note.md') {
+      return {
+        key: { kind: 'memory', id: 'pg_canonical_target', rel_path: 'wiki/target-note.md' },
+        state: 'active',
+        title: 'Target Note',
+        body: 'Target body',
+        rel_path: 'wiki/target-note.md',
+        content_sha256: 'sha-target',
+        current: { id: 'v-target', capture_ids: [], created_at: 1, actor: 'user' },
+        sources: [],
+        history: [],
+      };
+    }
+    if (deleted) throw { code: 'unavailable' };
+    return {
+      key: f.keyA,
+      state: 'active',
+      title: 'Origin Note',
+      body: 'See [Target](./target-note.md)',
+      rel_path: 'wiki/origin.md',
+      content_sha256: 'sha-origin-head',
+      current: { id: 'v-legacy-id', capture_ids: [], created_at: 1, actor: 'user' },
+      sources: [],
+      history: [],
+    };
+  };
+  f.overrides.library_edit = async () => ({ request_id: 'recreate-req', status: 'applied', after_version: 'sha-new' });
+
+  const initialReceipt = {
+    request_id: 'init-req',
+    status: 'applied',
+    after_version: 'sha-origin-head',
+    before_version: null,
+    memory_id: f.keyA.id,
+    capture_id: null,
+    action: 'edit',
+  };
+  const props = {
+    record: f.keyA,
+    revision: 0,
+    query: '',
+    initialReceipt,
+    onChanged: key => { if (key) changedKeys.push(structuredClone(key)); },
+    onDiscuss() {},
+    onBack() {},
+  };
+  const view = f.mount(Detail, props);
+  await f.settle();
+
+  // Receipt banner matches content_sha256 (headToken) even when current.id differs
+  assert(f.text(view.tree).includes('Current content saved as a new version'));
+
+  // Clicking relative wiki link resolves canonical page id (never passes rel_path as id)
+  const md = f.find(view, n => n.type === 'Markdown');
+  await md.props.onNavigateLink({ kind: 'wiki', relPath: 'wiki/target-note.md' });
+  await f.settle();
+  assert.deepEqual(changedKeys, [{ kind: 'memory', id: 'pg_canonical_target', rel_path: 'wiki/target-note.md' }]);
+
+  // File deleted on disk while editing -> "Save again as file" sends expected_version: null
+  f.find(view, n => n.props.className === 'detail-edit-action').props.onClick();
+  await f.settle();
+  deleted = true;
+  f.render(view, { ...props, revision: 1 });
+  await f.settle();
+  const editorNode = f.find(view, n => n.type.name === 'Editor');
+  assert.equal(editorNode.props.missingOnDisk, true);
+  const editor = f.mount(editorNode.type, editorNode.props);
+  await f.settle();
+  f.find(editor, n => n.type === 'button' && f.text(n) === 'Save again as file').props.onClick();
+  await f.settle();
+  assert.equal(f.calls.find(c => c.name === 'library_edit').args.draft.expected_version, null);
+});

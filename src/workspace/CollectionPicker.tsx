@@ -34,7 +34,7 @@ export default function CollectionPicker({ collection, onClose }: { collection: 
     setReadError("");
     const timer = setTimeout(() => {
       void call<Page>("library_query", { query: {
-        query, trash: false, keyword_only: true, exclude_collection_id: collection.id, offset, limit: pageSize,
+        query, trash: false, exclude_collection_id: collection.id, offset, limit: pageSize,
       } }).then(value => {
         if (!active) return;
         if (!value.items.length && offset > 0) setOffset(Math.max(0, offset - pageSize));

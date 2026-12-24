@@ -173,3 +173,69 @@ test('Discussion renders LintProposalCard inline on assistant message with stage
   assert.equal(f.calls.filter(c => c.name === 'lint_start').length, 1);
   assert.equal(f.find(app, n => n.type === Discussion).props.topic.id, 'lint-topic-1');
 });
+
+test('LintProposalCard stays visible after receipts arrive, gates apply during processing, and checks newly streamed safe findings without clobbering user toggles', async t => {
+  const f = workspaceFixture(t);
+  const Discussion = f.load('src/workspace/Discussion.tsx').default;
+  const { LintProposalCard } = f.load('src/workspace/Discussion.tsx');
+
+  // Even when receipts exist (e.g. safe fixes applied), Discussion keeps rendering LintProposalCard for ask_user + hasMore
+  f.messages(() => [
+    {
+      id: 'msg-lint-applied',
+      turn_id: 'turn-applied',
+      role: 'assistant',
+      status: 'complete',
+      text: 'Applied safe fixes; one contradiction still needs your decision.',
+      citations: [],
+      receipts: [{ request_id: 'r1', status: 'applied', memory_id: 'pg_plan', action: 'lint_apply', capture_id: null, before_version: 'a', after_version: 'b' }],
+      lint_findings: [
+        { ...sampleFindings[0], status: 'applied' },
+        sampleFindings[2],
+      ],
+      lint_has_more: true,
+      created_at: 2,
+    },
+  ]);
+  const disc = f.mount(Discussion, { topic: f.topic, configured: true, onSettings() {}, onRefresh() {}, onOpenRecord() {} });
+  await f.settle();
+  const cardNode = f.find(disc, n => n.type === LintProposalCard);
+  assert.equal(cardNode.props.processing, false);
+  assert.equal(cardNode.props.hasMore, true);
+
+  // Processing disables checkboxes and Apply button; streaming a new safe finding checks it without overwriting user uncheck
+  const initialProps = {
+    topicId: 'topic-stream',
+    turnId: 'turn-stream',
+    findings: [sampleFindings[0]],
+    hasMore: false,
+    processing: true,
+    onSource() {},
+    onOpenRecord() {},
+    onRefresh() {},
+  };
+  const card = f.mount(LintProposalCard, initialProps);
+  await f.settle();
+  assert.equal(f.find(card, n => n.type === 'button' && f.text(n) === 'Apply selected (1)').props.disabled, true);
+  assert.equal(f.find(card, n => n.type === 'input' && n.props.type === 'checkbox').props.disabled, true);
+
+  // Finish processing, user unchecks first safe finding, then a second safe finding streams in
+  f.render(card, { ...initialProps, processing: false });
+  await f.settle();
+  f.find(card, n => n.type === 'input' && n.props.type === 'checkbox').props.onChange();
+  await f.settle();
+  assert.equal(f.find(card, n => n.type === 'button' && f.text(n) === 'Apply selected (0)').props.disabled, true);
+
+  const secondSafe = {
+    ...sampleFindings[0],
+    id: 'find-stale-2',
+    title: 'Second streamed safe fix',
+  };
+  f.render(card, { ...initialProps, processing: false, findings: [sampleFindings[0], secondSafe, sampleFindings[1]] });
+  await f.settle();
+  const boxes = f.nodes(card.tree).filter(n => n.type === 'input' && n.props.type === 'checkbox');
+  assert.equal(boxes.length, 3);
+  assert.equal(boxes[0].props.checked, false, 'earlier user uncheck must be preserved');
+  assert.equal(boxes[1].props.checked, true, 'newly arrived safe finding must auto-check');
+  assert.equal(boxes[2].props.checked, false, 'newly arrived duplicate merge must stay unchecked');
+});

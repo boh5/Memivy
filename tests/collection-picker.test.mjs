@@ -10,7 +10,7 @@ test('the collection picker adds an explicit local search result to the open col
   let added = false;
   f.overrides.library_query = async ({ query }) => {
     assert.equal(query.exclude_collection_id, collection.id);
-    assert.equal(query.keyword_only, true);
+    assert.equal('keyword_only' in query, false);
     if (query.query === 'unavailable') throw 'Could not search';
     return { items: added ? [] : [row], next_offset: null };
   };
