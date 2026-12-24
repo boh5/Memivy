@@ -45,6 +45,8 @@ pub enum IngestStatus {
 pub struct IngestOutcome {
     pub status: IngestStatus,
     pub raw_ids: Vec<String>,
+    #[serde(default)]
+    pub raw_only_ids: Vec<String>,
     pub receipt: Option<OpReceipt>,
     pub reason: Option<String>,
 }
@@ -277,8 +279,11 @@ async fn run_ingest_with_limits(
         .collect();
 
     let defs = tools::ingest_tool_definitions(max_ops);
-    let raw_paths_all: Vec<String> = raws.iter().map(|r| r.record_key.rel_path.clone()).collect();
-    let raw_ids_all: Vec<String> = raws.iter().map(|r| r.record_key.id.clone()).collect();
+    let mut remaining_raws: Vec<(String, String)> = raws
+        .iter()
+        .map(|r| (r.record_key.id.clone(), r.record_key.rel_path.clone()))
+        .collect();
+    let mut marked_raw_only_ids: Vec<String> = Vec::new();
     let batch_owned = batch_id.map(str::to_owned);
 
     let mut latest_protocol = initial_checkpoints.clone();
@@ -333,12 +338,18 @@ async fn run_ingest_with_limits(
                                 Ok(a) => a,
                                 Err(_) => {
                                     let diag = protocol::diagnose_tool_arguments(&defs, name, args)
-                                        .unwrap_or_else(|| "Invalid wiki_apply_ingest arguments".into());
+                                        .unwrap_or_else(|| {
+                                            "Invalid wiki_apply_ingest arguments".into()
+                                        });
                                     return Ok(protocol::LoopReply::Tool(
                                         json!({"applied": false, "error": diag}),
                                     ));
                                 }
                             };
+                            let remaining_ids: Vec<String> =
+                                remaining_raws.iter().map(|(id, _)| id.clone()).collect();
+                            let remaining_paths: Vec<String> =
+                                remaining_raws.iter().map(|(_, p)| p.clone()).collect();
                             let flat_ops = tools::ingest_ops_to_flat_write_ops(&apply_args.ops);
                             let policy = tools::TranslationPolicy {
                                 protocol: &latest_protocol,
@@ -347,7 +358,7 @@ async fn run_ingest_with_limits(
                                 restrict_existing_collections: true,
                                 enforce_anti_shrinkage: true,
                                 allow_merge: false,
-                                add_sources: &raw_paths_all,
+                                add_sources: &remaining_paths,
                             };
                             let mutation_ops = match tools::translate_flat_write_ops(
                                 store, &flat_ops, &policy,
@@ -366,7 +377,8 @@ async fn run_ingest_with_limits(
                                 deferred_for_draft = true;
                                 outcome = Some(IngestOutcome {
                                     status: IngestStatus::DeferredForDraft,
-                                    raw_ids: raw_ids_all.clone(),
+                                    raw_ids: remaining_ids,
+                                    raw_only_ids: marked_raw_only_ids.clone(),
                                     receipt: None,
                                     reason: Some("Active editor draft on target page".into()),
                                 });
@@ -384,7 +396,7 @@ async fn run_ingest_with_limits(
                                 actor: OpActor::Ai,
                                 action: OpAction::Ingest,
                                 summary: apply_args.summary.chars().take(200).collect(),
-                                raw_ids: raw_ids_all.clone(),
+                                raw_ids: remaining_ids.clone(),
                                 consume_draft_key: None,
                                 ops: mutation_ops,
                             };
@@ -408,9 +420,11 @@ async fn run_ingest_with_limits(
                                         "receipt": receipt,
                                         "pages": pages
                                     });
+                                    remaining_raws.clear();
                                     outcome = Some(IngestOutcome {
                                         status: IngestStatus::Compiled,
-                                        raw_ids: raw_ids_all.clone(),
+                                        raw_ids: remaining_ids,
+                                        raw_only_ids: marked_raw_only_ids.clone(),
                                         receipt: Some(receipt),
                                         reason: None,
                                     });
@@ -437,13 +451,51 @@ async fn run_ingest_with_limits(
                                 Ok(a) => a,
                                 Err(_) => {
                                     let diag = protocol::diagnose_tool_arguments(&defs, name, args)
-                                        .unwrap_or_else(|| "Invalid wiki_mark_raw_only arguments".into());
+                                        .unwrap_or_else(|| {
+                                            "Invalid wiki_mark_raw_only arguments".into()
+                                        });
                                     return Ok(protocol::LoopReply::Tool(
                                         json!({"applied": false, "error": diag}),
                                     ));
                                 }
                             };
-                            for rid in &raw_ids_all {
+                            if mark_args.raw_paths.is_empty() {
+                                return Ok(protocol::LoopReply::Tool(json!({
+                                    "applied": false,
+                                    "error": "raw_paths must contain at least one pending raw path from this batch."
+                                })));
+                            }
+                            // Strictly resolve requested `raw_paths` against `remaining_raws` so a
+                            // partial batch skip NEVER silently drops other real notes in the batch!
+                            let mut matched_ids: Vec<String> = Vec::new();
+                            for req_ref in &mark_args.raw_paths {
+                                let trimmed = req_ref.trim();
+                                let found = remaining_raws
+                                    .iter()
+                                    .find(|(rid, rpath)| rpath == trimmed || rid == trimmed)
+                                    .map(|(rid, _)| rid.clone());
+                                match found {
+                                    Some(rid) => {
+                                        if !matched_ids.contains(&rid) {
+                                            matched_ids.push(rid);
+                                        }
+                                    }
+                                    None => {
+                                        let allowed: Vec<&str> = remaining_raws
+                                            .iter()
+                                            .map(|(_, p)| p.as_str())
+                                            .collect();
+                                        return Ok(protocol::LoopReply::Tool(json!({
+                                            "applied": false,
+                                            "error": format!(
+                                                "Unknown or already handled raw path '{trimmed}'. Remaining raw_paths in this batch: [{}].",
+                                                allowed.join(", ")
+                                            )
+                                        })));
+                                    }
+                                }
+                            }
+                            for rid in &matched_ids {
                                 if let Err(e) = store.set_raw_override(
                                     rid,
                                     RawOverrideStatus::RawOnly,
@@ -455,17 +507,35 @@ async fn run_ingest_with_limits(
                                     ));
                                 }
                                 let _ = store.clear_compile_error(rid);
+                                if !marked_raw_only_ids.contains(rid) {
+                                    marked_raw_only_ids.push(rid.clone());
+                                }
                             }
-                            outcome = Some(IngestOutcome {
-                                status: IngestStatus::RawOnly,
-                                raw_ids: raw_ids_all.clone(),
-                                receipt: None,
-                                reason: Some(mark_args.reason.clone()),
-                            });
-                            return Ok(protocol::LoopReply::StopWithTool(json!({
+                            remaining_raws.retain(|(rid, _)| !matched_ids.contains(rid));
+                            if remaining_raws.is_empty() {
+                                outcome = Some(IngestOutcome {
+                                    status: IngestStatus::RawOnly,
+                                    raw_ids: Vec::new(),
+                                    raw_only_ids: marked_raw_only_ids.clone(),
+                                    receipt: None,
+                                    reason: Some(mark_args.reason.clone()),
+                                });
+                                return Ok(protocol::LoopReply::StopWithTool(json!({
+                                    "applied": true,
+                                    "status": "raw_only",
+                                    "marked_raw_ids": matched_ids,
+                                    "remaining_raw_paths": [],
+                                    "reason": mark_args.reason
+                                })));
+                            }
+                            let left: Vec<&str> =
+                                remaining_raws.iter().map(|(_, p)| p.as_str()).collect();
+                            return Ok(protocol::LoopReply::Tool(json!({
                                 "applied": true,
-                                "status": "raw_only",
-                                "reason": mark_args.reason
+                                "status": "raw_only_partial",
+                                "marked_raw_ids": matched_ids,
+                                "remaining_raw_paths": left,
+                                "note": "Remaining pending raw note(s) in this batch still need wiki_apply_ingest (or wiki_mark_raw_only)."
                             })));
                         }
                         _ => {
@@ -494,7 +564,7 @@ async fn run_ingest_with_limits(
         Err(err) => AgentFailure::from(err),
     };
     if !deferred_for_draft {
-        for rid in &raw_ids_all {
+        for (rid, _) in &remaining_raws {
             let _ = store.record_compile_error(rid, failure.code());
         }
     }
@@ -548,14 +618,16 @@ pub async fn run_batch_ingest(
             Ok(outcome) => match outcome.status {
                 IngestStatus::Compiled => {
                     compiled_count += outcome.raw_ids.len();
+                    raw_only_count += outcome.raw_only_ids.len();
                     if let Some(rec) = outcome.receipt {
                         receipts.push(rec);
                     }
                 }
                 IngestStatus::RawOnly => {
-                    raw_only_count += outcome.raw_ids.len();
+                    raw_only_count += outcome.raw_only_ids.len().max(outcome.raw_ids.len());
                 }
                 IngestStatus::DeferredForDraft => {
+                    raw_only_count += outcome.raw_only_ids.len();
                     deferred_raw_ids.extend(outcome.raw_ids);
                 }
             },

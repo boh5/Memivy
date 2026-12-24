@@ -153,11 +153,25 @@ pub async fn run_discussion(
                         .map_err(|_| ProbeError::InvalidResponse)?;
                     state::turn_fence(&db, turn_id, attempt_id)
                         .map_err(|_| ProbeError::InvalidResponse)?;
-                    // Keep Block 1 instruction current while preserving cached Block 2.
+                    // Keep Block 1 instruction current for ALL providers (so retrying with toggled
+                    // memory_paused / maintenance_paused never sends stale system rules) while
+                    // preserving cached Block 2 `index.md`.
                     if let Some(Message::System { content }) = wire.first_mut() {
                         let expected = discussion_instruction(language, options);
                         if config.provider == crate::model::Provider::Anthropic {
-                            *content = expected;
+                            if *content != expected {
+                                *content = expected;
+                            }
+                        } else {
+                            let marker = "\n\n## Vault Catalog (index.md)\n";
+                            if let Some((_, catalog_tail)) = content.split_once(marker) {
+                                let desired = format!("{expected}{marker}{catalog_tail}");
+                                if *content != desired {
+                                    *content = desired;
+                                }
+                            } else if *content != expected {
+                                *content = expected;
+                            }
                         }
                     }
                 }
@@ -359,16 +373,15 @@ fn execute_discussion_tool(
                     );
                 }
             };
-            // Archive each cited user message into immutable `raw/` first (idempotently).
-            let mut archived_raw_ids = Vec::new();
-            let mut archived_raw_paths = Vec::new();
+            // Step 1: Read-only validation of all cited `source_message_ids` BEFORE any writes.
+            let mut validated_sources: Vec<(String, String)> = Vec::new();
+            let mut seen_msg_ids: HashSet<String> = HashSet::new();
             for msg_id in &write_args.source_message_ids {
-                let user_msg = match state::user_message_in_conversation(
-                    store,
-                    conversation_id,
-                    msg_id,
-                ) {
-                    Ok(Some(found)) => found,
+                if !seen_msg_ids.insert(msg_id.clone()) {
+                    continue;
+                }
+                match state::user_message_in_conversation(store, conversation_id, msg_id) {
+                    Ok(Some((text, _))) => validated_sources.push((msg_id.clone(), text)),
                     Ok(None) => {
                         return (
                             json!({"applied": false, "error": format!("source_message_id '{msg_id}' is not a user message in this conversation")}),
@@ -383,11 +396,42 @@ fn execute_discussion_tool(
                             false,
                         );
                     }
+                }
+            }
+
+            // Step 2: Validate & translate `ops` AND check active editor drafts BEFORE
+            // writing anything to immutable `raw/` (prevents orphaned `pending` raw files on rejection!).
+            let policy = tools::TranslationPolicy {
+                protocol,
+                call_id,
+                max_ops: QUERY_MAX_WRITE_OPS,
+                restrict_existing_collections: false,
+                enforce_anti_shrinkage: false,
+                allow_merge: !options.maintenance_paused,
+                add_sources: &[],
+            };
+            let mut mutation_ops =
+                match tools::translate_flat_write_ops(store, &write_args.ops, &policy) {
+                    Ok(ops) => ops,
+                    Err(err) => return (json!({"applied": false, "error": err}), None, false),
                 };
-                let det_req_id = deterministic_message_request_id(conversation_id, msg_id);
+            if has_conflicting_draft_for_mutation_ops(store, &mutation_ops) {
+                return (
+                    json!({"applied": false, "error": "One of the target pages has an active unsaved draft in the editor; save or close the draft before updating it."}),
+                    None,
+                    false,
+                );
+            }
+
+            // Step 3: Archive validated user messages into immutable `raw/` first, then attach
+            // their canonical paths onto the translated `mutation_ops` right before `apply_ops`.
+            let mut archived_raw_ids = Vec::new();
+            let mut archived_raw_paths = Vec::new();
+            for (msg_id, text) in validated_sources {
+                let det_req_id = deterministic_message_request_id(conversation_id, &msg_id);
                 match store.capture_raw(&CaptureRawRequest {
                     request_id: Some(det_req_id),
-                    text: user_msg.0,
+                    text,
                     origin: RawOrigin::Discussion,
                     source_app: "Memivy".into(),
                     authorship: Authorship::User,
@@ -414,21 +458,7 @@ fn execute_discussion_tool(
                     }
                 }
             }
-
-            let policy = tools::TranslationPolicy {
-                protocol,
-                call_id,
-                max_ops: QUERY_MAX_WRITE_OPS,
-                restrict_existing_collections: false,
-                enforce_anti_shrinkage: false,
-                allow_merge: !options.maintenance_paused,
-                add_sources: &archived_raw_paths,
-            };
-            let mutation_ops =
-                match tools::translate_flat_write_ops(store, &write_args.ops, &policy) {
-                    Ok(ops) => ops,
-                    Err(err) => return (json!({"applied": false, "error": err}), None, false),
-                };
+            attach_sources_to_mutation_ops(&mut mutation_ops, &archived_raw_paths);
 
             let req = CommitOpsRequest {
                 request_id: operation_id.to_owned(),
@@ -1015,6 +1045,65 @@ pub(crate) fn extract_used_citations(
         }
     }
     out
+}
+
+fn attach_sources_to_mutation_ops(ops: &mut [crate::vault::WikiMutationOp], raw_paths: &[String]) {
+    if raw_paths.is_empty() {
+        return;
+    }
+    for op in ops {
+        match op {
+            crate::vault::WikiMutationOp::Create { sources, .. } => {
+                for rp in raw_paths {
+                    if !sources.contains(rp) {
+                        sources.push(rp.clone());
+                    }
+                }
+            }
+            crate::vault::WikiMutationOp::Append { add_sources, .. }
+            | crate::vault::WikiMutationOp::Update { add_sources, .. }
+            | crate::vault::WikiMutationOp::MergeArchive { add_sources, .. } => {
+                for rp in raw_paths {
+                    if !add_sources.contains(rp) {
+                        add_sources.push(rp.clone());
+                    }
+                }
+            }
+            crate::vault::WikiMutationOp::UpdateMeta { .. } => {}
+        }
+    }
+}
+
+fn has_conflicting_draft_for_mutation_ops(
+    store: &VaultStore,
+    ops: &[crate::vault::WikiMutationOp],
+) -> bool {
+    for op in ops {
+        let targets: Vec<&str> = match op {
+            crate::vault::WikiMutationOp::Create { .. } => vec![],
+            crate::vault::WikiMutationOp::Append { rel_path, .. }
+            | crate::vault::WikiMutationOp::Update { rel_path, .. }
+            | crate::vault::WikiMutationOp::UpdateMeta { rel_path, .. } => {
+                vec![rel_path.as_str()]
+            }
+            crate::vault::WikiMutationOp::MergeArchive {
+                source_rel_path,
+                target_rel_path,
+                ..
+            } => vec![source_rel_path.as_str(), target_rel_path.as_str()],
+        };
+        for rp in targets {
+            let page_id = store.read_wiki(rp).ok().map(|d| d.record_key.id);
+            if store
+                .state_db()
+                .has_conflicting_draft(rp, page_id.as_deref(), None)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn deterministic_message_request_id(conversation_id: &str, message_id: &str) -> String {

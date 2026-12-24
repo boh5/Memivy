@@ -1314,3 +1314,543 @@ async fn batch_ingest_honors_cancellation_and_discussion_generates_title() {
     assert_eq!(conv.title, "Weekend Mountain Bike Route Plan");
     assert!(conv.title_generated);
 }
+
+#[tokio::test]
+async fn wiki_write_pages_validation_failure_leaves_zero_orphan_raws() {
+    let (_dir, store) = open_test_vault();
+    let seeded = store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::User,
+            action: OpAction::Edit,
+            summary: "Seed page".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("plans".into()),
+                title: "Plans".into(),
+                summary: "Plans".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "Initial plan.".into(),
+            }],
+        })
+        .unwrap();
+    let path = seeded.touched_paths[0].clone();
+    let sha = store.read_wiki(&path).unwrap().content_sha256;
+
+    let conv_id = Uuid::new_v4().to_string();
+    store
+        .state_db()
+        .create_conversation(&conv_id, "No orphans", None)
+        .unwrap();
+    let turn_id = Uuid::new_v4().to_string();
+    let attempt = Uuid::new_v4().to_string();
+    let exec = begin_turn(
+        &store,
+        &turn_id,
+        &attempt,
+        &conv_id,
+        "Remember we launch on Friday.",
+        &[],
+        None,
+    )
+    .unwrap();
+    let umsg = exec.user_message_id.clone();
+
+    // Model attempts to update `plans.md` WITHOUT calling `wiki_read_pages` first!
+    // Validation must fail BEFORE writing `source_message_ids` into `raw/`.
+    let (config, _reqs, server) =
+        spawn_mock(Provider::OpenaiCompatible, 3, move |idx, req| match idx {
+            0 => openai_sse_tool(
+                "blind_write",
+                "wiki_write_pages",
+                json!({
+                    "summary": "Blind update without full read",
+                    "source_message_ids": [umsg],
+                    "ops": [{
+                        "op": "update",
+                        "rel_path": path,
+                        "expected_sha256": sha,
+                        "merge_into_rel_path": null,
+                        "title": "Plans",
+                        "index_summary": "Launch Friday",
+                        "collections": null,
+                        "content": "We launch on Friday."
+                    }]
+                }),
+            ),
+            1 => {
+                let last = req["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(last.contains("not read before update"));
+                openai_sse_text("Could not update without reading the page first.")
+            }
+            _ => openai_sse_text(r#"["Read Plans first", "Try saving again"]"#),
+        });
+
+    run_discussion(
+        &store,
+        &config,
+        &turn_id,
+        &attempt,
+        "en",
+        DiscussionOptions::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    server.join();
+
+    // ZERO orphaned raw files created!
+    let raws = store
+        .list_raw(&RawListQuery {
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        raws.total, 0,
+        "Failed wiki_write_pages must leave zero orphan raw files"
+    );
+}
+
+#[tokio::test]
+async fn ingest_mark_raw_only_marks_only_requested_subset_in_coalesced_batch() {
+    let (_dir, store) = open_test_vault();
+    let real_note = capture_user_raw(&store, "Decided to use Rust 2024 edition for Memivy.");
+    let noise_note = capture_user_raw(&store, "test 123 ignore me");
+
+    let noise_path = noise_note.rel_path.clone();
+    let (config, _reqs, server) =
+        spawn_mock(Provider::OpenaiCompatible, 2, move |idx, req| match idx {
+            0 => openai_sse_tool(
+                "skip_noise",
+                "wiki_mark_raw_only",
+                json!({
+                    "raw_paths": [noise_path],
+                    "reason": "Pure test noise"
+                }),
+            ),
+            _ => {
+                let last = req["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(last.contains("raw_only_partial"));
+                openai_sse_tool(
+                    "compile_real",
+                    "wiki_apply_ingest",
+                    json!({
+                        "summary": "Recorded Rust 2024 edition decision",
+                        "ops": [{
+                            "op": "create",
+                            "rel_path": null,
+                            "expected_sha256": null,
+                            "title": "Rust Toolchain",
+                            "index_summary": "Use Rust 2024 edition for Memivy.",
+                            "collections": [],
+                            "content": "- [Decided] Use Rust 2024 edition for Memivy."
+                        }]
+                    }),
+                )
+            }
+        });
+
+    let out = run_ingest(
+        &store,
+        &config,
+        &[real_note.raw_id.clone(), noise_note.raw_id.clone()],
+        None,
+        "en",
+    )
+    .await
+    .unwrap();
+    server.join();
+
+    assert_eq!(out.status, IngestStatus::Compiled);
+    assert_eq!(out.raw_ids, vec![real_note.raw_id.clone()]);
+    assert_eq!(out.raw_only_ids, vec![noise_note.raw_id.clone()]);
+    assert_eq!(
+        store.read_raw(&noise_note.raw_id).unwrap().status,
+        RawCompileStatus::RawOnly
+    );
+    assert_eq!(
+        store.read_raw(&real_note.raw_id).unwrap().status,
+        RawCompileStatus::Compiled
+    );
+    let created_path = &out.receipt.unwrap().touched_paths[0];
+    let page = store.read_wiki(created_path).unwrap();
+    let source_ids: Vec<&str> = page.sources.iter().map(|s| s.raw_id.as_str()).collect();
+    assert_eq!(source_ids, vec![real_note.raw_id.as_str()]);
+}
+
+#[tokio::test]
+async fn retry_turn_blocks_processing_and_undone_and_refreshes_non_anthropic_prompt() {
+    let (_dir, store) = open_test_vault();
+    let conv_id = Uuid::new_v4().to_string();
+    store
+        .state_db()
+        .create_conversation(&conv_id, "Retry guard", None)
+        .unwrap();
+    let turn_id = Uuid::new_v4().to_string();
+    let attempt1 = Uuid::new_v4().to_string();
+    begin_turn(
+        &store,
+        &turn_id,
+        &attempt1,
+        &conv_id,
+        "Check retry",
+        &[],
+        None,
+    )
+    .unwrap();
+
+    // 1. Cannot hijack an actively processing turn.
+    assert_eq!(
+        retry_turn(&store, &turn_id, &Uuid::new_v4().to_string()).unwrap_err(),
+        VaultError::Conflict
+    );
+
+    // 2. Fail the first OpenAI-compatible attempt (persisting initial checkpoint without pause).
+    let (fail_cfg, _reqs1, srv1) =
+        spawn_mock(Provider::OpenaiCompatible, 1, |_, _| MockReply::status(503));
+    let _ = run_discussion(
+        &store,
+        &fail_cfg,
+        &turn_id,
+        &attempt1,
+        "en",
+        DiscussionOptions::default(),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    srv1.join();
+    stop_turn(&store, &turn_id, &attempt1, "failed", Some("network")).unwrap();
+
+    // 3. Retry with `memory_paused: true` -> non-Anthropic system message MUST be refreshed!
+    let attempt2 = Uuid::new_v4().to_string();
+    retry_turn(&store, &turn_id, &attempt2).unwrap();
+    let (ok_cfg, reqs2, srv2) = spawn_mock(Provider::OpenaiCompatible, 2, |idx, _| match idx {
+        0 => openai_sse_text("Answered after retry."),
+        _ => openai_sse_text(r#"["Next step", "Check notes"]"#),
+    });
+    run_discussion(
+        &store,
+        &ok_cfg,
+        &turn_id,
+        &attempt2,
+        "en",
+        DiscussionOptions {
+            memory_paused: true,
+            maintenance_paused: false,
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv2.join();
+    let sys_prompt = reqs2.lock().unwrap()[0]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        sys_prompt.contains("Memory updates are PAUSED"),
+        "Non-Anthropic retry must refresh system prompt options"
+    );
+    assert!(
+        sys_prompt.contains("## Vault Catalog (index.md)"),
+        "Non-Anthropic retry must preserve cached index.md suffix"
+    );
+
+    // 4. Turn whose committed ops were undone cannot be retried.
+    let undone_turn = Uuid::new_v4().to_string();
+    let u_attempt = Uuid::new_v4().to_string();
+    begin_turn(
+        &store,
+        &undone_turn,
+        &u_attempt,
+        &conv_id,
+        "Save X",
+        &[],
+        None,
+    )
+    .unwrap();
+    let rec = store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: Some(undone_turn.clone()),
+            actor: OpActor::Ai,
+            action: OpAction::Discussion,
+            summary: "Create X".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("x-note".into()),
+                title: "X".into(),
+                summary: "X".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "X".into(),
+            }],
+        })
+        .unwrap();
+    store.undo_op(&rec.op_id).unwrap();
+    stop_turn(
+        &store,
+        &undone_turn,
+        &u_attempt,
+        "cancelled",
+        Some("changes_undone"),
+    )
+    .unwrap();
+    assert_eq!(
+        retry_turn(&store, &undone_turn, &Uuid::new_v4().to_string()).unwrap_err(),
+        VaultError::Conflict
+    );
+}
+
+#[tokio::test]
+async fn icloud_evicted_citation_stays_available_and_lint_apply_is_idempotent() {
+    let (_dir, store) = open_test_vault();
+    let seeded = store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::User,
+            action: OpAction::Edit,
+            summary: "Seed cloud page".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("cloud-note".into()),
+                title: "Cloud Note".into(),
+                summary: "Synced to iCloud".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "Synced note body.".into(),
+            }],
+        })
+        .unwrap();
+    let path = seeded.touched_paths[0].clone();
+    let detail = store.read_wiki(&path).unwrap();
+    let pid = detail.record_key.id.clone();
+
+    let conv_id = Uuid::new_v4().to_string();
+    store
+        .state_db()
+        .create_conversation(&conv_id, "Cloud citation", None)
+        .unwrap();
+    let turn_id = Uuid::new_v4().to_string();
+    let attempt = Uuid::new_v4().to_string();
+    begin_turn(
+        &store,
+        &turn_id,
+        &attempt,
+        &conv_id,
+        "Read cloud note",
+        &[],
+        None,
+    )
+    .unwrap();
+
+    let p_clone = path.clone();
+    let pid_clone = pid.clone();
+    let (cfg, _reqs, srv) = spawn_mock(Provider::OpenaiCompatible, 3, move |idx, _| match idx {
+        0 => openai_sse_tool(
+            "read_cloud",
+            "wiki_read_pages",
+            json!({"rel_paths": [p_clone], "start_char": 0, "max_total_chars": 8000}),
+        ),
+        1 => openai_sse_text(&format!("See [Cloud Note](memivy://wiki/{pid_clone}).")),
+        _ => openai_sse_text(r#"["Check more", "Done"]"#),
+    });
+    run_discussion(
+        &store,
+        &cfg,
+        &turn_id,
+        &attempt,
+        "en",
+        DiscussionOptions::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv.join();
+
+    // Evict the file to a legacy `.cloud-note.md.icloud` stub!
+    let abs = store.vault_root().join(&path);
+    std::fs::remove_file(&abs).unwrap();
+    std::fs::write(
+        store.vault_root().join("wiki/.cloud-note.md.icloud"),
+        b"stub",
+    )
+    .unwrap();
+
+    // Citation must stay `available: true` (NOT mislabeled as deleted)!
+    let rich = conversation_messages_rich(&store, &conv_id).unwrap();
+    let assistant = rich.iter().find(|m| m.role == "assistant").unwrap();
+    assert_eq!(assistant.citations.len(), 1);
+    assert!(
+        assistant.citations[0].available,
+        "iCloud evicted citation must not be mislabeled unavailable/deleted"
+    );
+    assert_eq!(
+        assistant.citations[0].rel_path.as_deref(),
+        Some(path.as_str())
+    );
+
+    // Also verify sequential partial `apply_lint_findings` preserves sibling finding statuses
+    // via atomic BEGIN IMMEDIATE RMW and supports idempotent replay on identical `request_id`.
+    let (_ldir, lstore) = open_test_vault();
+    let p1 = lstore
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::User,
+            action: OpAction::Edit,
+            summary: "Seed A".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("alpha".into()),
+                title: "Alpha".into(),
+                summary: "Alpha".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "Alpha old content.".into(),
+            }],
+        })
+        .unwrap()
+        .touched_paths[0]
+        .clone();
+    let p2 = lstore
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: None,
+            actor: OpActor::User,
+            action: OpAction::Edit,
+            summary: "Seed B".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("beta".into()),
+                title: "Beta".into(),
+                summary: "Beta".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "Beta old content.".into(),
+            }],
+        })
+        .unwrap()
+        .touched_paths[0]
+        .clone();
+    let sha1 = lstore.read_wiki(&p1).unwrap().content_sha256;
+    let sha2 = lstore.read_wiki(&p2).unwrap().content_sha256;
+    let lconv = Uuid::new_v4().to_string();
+    lstore
+        .state_db()
+        .create_conversation(&lconv, "Lint RMW", None)
+        .unwrap();
+    let lturn = Uuid::new_v4().to_string();
+    let lattempt = Uuid::new_v4().to_string();
+    begin_turn(&lstore, &lturn, &lattempt, &lconv, "Run lint", &[], None).unwrap();
+
+    let (p1_c, p2_c) = (p1.clone(), p2.clone());
+    let (lcfg, _lreqs, lsrv) = spawn_mock(Provider::OpenaiCompatible, 4, move |idx, _| match idx {
+        0 => openai_sse_tool(
+            "lr",
+            "wiki_read_pages",
+            json!({"rel_paths": [p1_c, p2_c], "start_char": 0, "max_total_chars": 8000}),
+        ),
+        1 => openai_sse_tool(
+            "lf1",
+            "lint_propose_finding",
+            json!({
+                "kind": "stale",
+                "severity": "low",
+                "title": "Refresh Alpha",
+                "explanation": "Clarify Alpha wording",
+                "evidence_raw_paths": [],
+                "resolution_mode": "proposed_ops",
+                "ops": [{
+                    "op": "update",
+                    "rel_path": p1_c,
+                    "expected_sha256": sha1,
+                    "merge_into_rel_path": null,
+                    "title": "Alpha",
+                    "index_summary": "Alpha refreshed",
+                    "collections": null,
+                    "content": "Alpha refreshed content."
+                }]
+            }),
+        ),
+        2 => openai_sse_tool(
+            "lf2",
+            "lint_propose_finding",
+            json!({
+                "kind": "stale",
+                "severity": "low",
+                "title": "Refresh Beta",
+                "explanation": "Clarify Beta wording",
+                "evidence_raw_paths": [],
+                "resolution_mode": "proposed_ops",
+                "ops": [{
+                    "op": "update",
+                    "rel_path": p2_c,
+                    "expected_sha256": sha2,
+                    "merge_into_rel_path": null,
+                    "title": "Beta",
+                    "index_summary": "Beta refreshed",
+                    "collections": null,
+                    "content": "Beta refreshed content."
+                }]
+            }),
+        ),
+        _ => openai_sse_text("Proposed two independent lint refreshes."),
+    });
+    let lout = run_lint(&lstore, &lcfg, &lturn, &lattempt, None, "en", |_| {})
+        .await
+        .unwrap();
+    lsrv.join();
+    assert_eq!(lout.findings.len(), 2);
+    let f1_id = lout.findings[0].id.clone();
+    let f2_id = lout.findings[1].id.clone();
+
+    let req1 = Uuid::new_v4().to_string();
+    let res1 =
+        apply_lint_findings(&lstore, &lconv, &lturn, std::slice::from_ref(&f1_id), &req1).unwrap();
+    let receipt1 = res1.receipt.expect("first apply must commit");
+    // Replaying exact `request_id` is idempotent and returns the same op_id.
+    let replay1 =
+        apply_lint_findings(&lstore, &lconv, &lturn, std::slice::from_ref(&f1_id), &req1).unwrap();
+    assert_eq!(replay1.receipt.unwrap().op_id, receipt1.op_id);
+
+    // Applying second finding independently marks both Applied without clobbering finding 1.
+    let req2 = Uuid::new_v4().to_string();
+    let res2 =
+        apply_lint_findings(&lstore, &lconv, &lturn, std::slice::from_ref(&f2_id), &req2).unwrap();
+    assert!(res2.receipt.is_some());
+
+    let msgs = conversation_messages_rich(&lstore, &lconv).unwrap();
+    let lmsg = msgs.iter().find(|m| m.role == "assistant").unwrap();
+    assert_eq!(lmsg.lint_findings.len(), 2);
+    assert!(
+        lmsg.lint_findings
+            .iter()
+            .all(|f| f.status == LintFindingStatus::Applied),
+        "Both lint findings must persist Applied status after sequential applies"
+    );
+}

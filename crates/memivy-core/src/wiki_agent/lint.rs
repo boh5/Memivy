@@ -527,6 +527,19 @@ pub async fn run_lint(
     .await
     .map_err(AgentFailure::from)?;
 
+    let total_prescan_candidates = prescan.bloated_pages.len()
+        + prescan.stale_tentative_pages.len()
+        + prescan.candidate_duplicate_pairs.len()
+        + prescan.broken_source_pages.len()
+        + usize::from(prescan.pending_raw_count > 0);
+    if payload.findings.len() >= MAX_LINT_FINDINGS
+        && total_prescan_candidates > MAX_LINT_FINDINGS
+        && !payload.has_more
+    {
+        payload.has_more = true;
+        let _ = state::save_turn_lint_payload(store, turn_id, attempt_id, &payload);
+    }
+
     let _ = store.state_db().set_last_lint_at(now_ms());
     let current = state::turn_execution(store, turn_id).map_err(AgentFailure::from)?;
     let citations = extract_used_citations(&current.text, &final_protocol);
@@ -698,6 +711,29 @@ pub fn apply_lint_findings(
     // Idempotent replay when the same `request_id` was already committed for this lint turn.
     if let Some((existing, _)) = store.state_db().read_op_by_request_id(request_id)? {
         if existing.turn_id.as_deref() == Some(turn_id) && existing.action == OpAction::Lint {
+            if let Some((stored_conv, payload)) = state::load_turn_lint_payload(store, turn_id)?
+                && stored_conv == conversation_id
+            {
+                let touched: HashSet<&str> =
+                    existing.touched_paths.iter().map(String::as_str).collect();
+                let to_heal: Vec<String> = payload
+                    .findings
+                    .iter()
+                    .filter(|s| {
+                        finding_ids.iter().any(|id| id == &s.finding.id)
+                            && s.finding.status == LintFindingStatus::Pending
+                            && !s.finding.affected_paths.is_empty()
+                            && s.finding
+                                .affected_paths
+                                .iter()
+                                .all(|p| touched.contains(p.as_str()))
+                    })
+                    .map(|s| s.finding.id.clone())
+                    .collect();
+                if !to_heal.is_empty() {
+                    let _ = state::mark_lint_findings_applied(store, turn_id, &to_heal);
+                }
+            }
             return Ok(LintApplyResult {
                 receipt: Some(existing),
                 conflicts: Vec::new(),
@@ -705,7 +741,7 @@ pub fn apply_lint_findings(
         }
         return Err(VaultError::RequestConflict);
     }
-    let Some((stored_conv, mut payload)) = state::load_turn_lint_payload(store, turn_id)? else {
+    let Some((stored_conv, payload)) = state::load_turn_lint_payload(store, turn_id)? else {
         return Err(VaultError::Unavailable);
     };
     if stored_conv != conversation_id {
@@ -713,12 +749,13 @@ pub fn apply_lint_findings(
     }
 
     let wanted: HashSet<&str> = finding_ids.iter().map(String::as_str).collect();
-    let mut selected_indices = Vec::new();
+    let mut selected_finding_ids: Vec<String> = Vec::new();
+    let mut selected_titles: Vec<String> = Vec::new();
     let mut combined_ops: Vec<WikiMutationOp> = Vec::new();
     let mut target_checks: Vec<(String, String, i64)> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
 
-    for (idx, stored) in payload.findings.iter().enumerate() {
+    for stored in &payload.findings {
         if !wanted.contains(stored.finding.id.as_str()) {
             continue;
         }
@@ -739,9 +776,10 @@ pub fn apply_lint_findings(
             }
             combined_ops.push(op.clone());
         }
-        selected_indices.push(idx);
+        selected_finding_ids.push(stored.finding.id.clone());
+        selected_titles.push(stored.finding.title.clone());
     }
-    if selected_indices.is_empty() {
+    if selected_finding_ids.is_empty() {
         return Err(VaultError::Unavailable);
     }
 
@@ -754,10 +792,10 @@ pub fn apply_lint_findings(
         });
     }
 
-    let summary = if selected_indices.len() == 1 {
-        payload.findings[selected_indices[0]].finding.title.clone()
+    let summary = if selected_titles.len() == 1 {
+        selected_titles[0].clone()
     } else {
-        format!("Applied {} lint findings", selected_indices.len())
+        format!("Applied {} lint findings", selected_titles.len())
     };
     let req = CommitOpsRequest {
         request_id: request_id.to_owned(),
@@ -773,10 +811,9 @@ pub fn apply_lint_findings(
 
     match store.apply_staged_ops(&req) {
         Ok(receipt) => {
-            for idx in selected_indices {
-                payload.findings[idx].finding.status = LintFindingStatus::Applied;
-            }
-            state::update_turn_lint_payload_unconditional(store, turn_id, &payload)?;
+            // Re-read & update `lint_findings_json` inside a `BEGIN IMMEDIATE` transaction
+            // so concurrent updates to other findings on the same turn are never clobbered.
+            state::mark_lint_findings_applied(store, turn_id, &selected_finding_ids)?;
             let _ = store
                 .cache_db()
                 .emit_ui_change("discussion", conversation_id, false);

@@ -193,6 +193,11 @@ fn mcp_reloads_on_live_vault_switch_and_handles_busy_write_lock_gracefully() {
         })
         .unwrap();
 
+    // Establish the lazy MCP store on Vault A before simulating a concurrent app write lock.
+    let initial_idx = mcp.wiki_index(&McpWikiIndexArgs::default()).unwrap();
+    assert!(!initial_idx.sync_stale);
+    assert_eq!(initial_idx.total_pages, 1);
+
     // Hold write.lock on Vault A -> read-only MCP returns `sync_stale: true` after ~150ms without failing!
     let _write_hold =
         locks::vault_write_lock(store_a.vault_local_dir(), Duration::from_secs(1)).unwrap();
@@ -250,5 +255,104 @@ fn mcp_reports_vault_permission_denied_when_vault_dir_is_unreadable() {
     if let Err(e) = err {
         assert_eq!(e, VaultError::PermissionDenied);
         assert_eq!(e.code(), "vault_permission_denied");
+    }
+}
+
+#[test]
+fn prod_mcp_with_memivy_data_dir_resolves_to_home_memivy_not_app_support_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let prod_app = home.join("Library/Application Support/com.memivy.app");
+    let prod_upper = home.join("Library/Application Support/COM.MEMIVY.APP");
+    let dev_app = home.join("Library/Application Support/com.memivy.app.dev");
+    let qa_app = dir.path().join("qa-isolated");
+    std::fs::create_dir_all(&prod_app).unwrap();
+    std::fs::create_dir_all(&dev_app).unwrap();
+    std::fs::create_dir_all(&qa_app).unwrap();
+
+    // Standard prod app_dir (even with MEMIVY_DATA_DIR set by src-tauri/src/mcp.rs)
+    // must NOT be treated as QA-isolated; fallback Vault must be ~/Memivy!
+    assert!(!is_qa_isolated_app_dir(&prod_app, &home));
+    assert_eq!(
+        resolve_default_vault_for_mcp(&prod_app, &home),
+        home.join("Memivy")
+    );
+    assert!(!is_qa_isolated_app_dir(&prod_upper, &home));
+    assert_eq!(
+        resolve_default_vault_for_mcp(&prod_upper, &home),
+        home.join("Memivy")
+    );
+
+    // Dev and custom QA MEMIVY_DATA_DIR stay isolated in <app_dir>/vault.
+    assert_eq!(
+        resolve_default_vault_for_mcp(&dev_app, &home),
+        dev_app.join("vault")
+    );
+    assert!(is_qa_isolated_app_dir(&qa_app, &home));
+    assert_eq!(
+        resolve_default_vault_for_mcp(&qa_app, &home),
+        qa_app.join("vault")
+    );
+}
+
+#[test]
+fn mcp_startup_is_lazy_respects_disabled_without_creating_vault_and_survives_tcc_denied() {
+    // 1. Disabled mcp.json: opening VaultMcpService + failing tool calls NEVER create the Vault!
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app-disabled");
+    let vault_dir = dir.path().join("never-created-vault");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    VaultConfig {
+        vault_path: vault_dir.clone(),
+    }
+    .save(&app_dir)
+    .unwrap();
+    locks::set_mcp_enabled(&app_dir, false).unwrap();
+
+    let (service, _session) = VaultMcpService::open_for_dir(&app_dir).unwrap();
+    assert!(
+        !vault_dir.exists(),
+        "Opening disabled MCP service must not create vault directories"
+    );
+    assert_eq!(
+        service
+            .wiki_index(&McpWikiIndexArgs::default())
+            .unwrap_err(),
+        VaultError::McpDisabled
+    );
+    assert!(
+        !vault_dir.exists(),
+        "Disabled MCP tool call must fail before touching the vault"
+    );
+
+    // 2. TCC-denied (0o000) vault: opening VaultMcpService STILL succeeds so handshake/tools/list
+    //    never crash, while tool calls return structured `vault_permission_denied`!
+    let dir2 = tempfile::tempdir().unwrap();
+    let app2 = dir2.path().join("app-tcc");
+    let locked_vault = dir2.path().join("locked-vault");
+    std::fs::create_dir_all(&app2).unwrap();
+    std::fs::create_dir_all(&locked_vault).unwrap();
+    VaultConfig {
+        vault_path: locked_vault.clone(),
+    }
+    .save(&app2)
+    .unwrap();
+    let orig_mode = std::fs::metadata(&locked_vault)
+        .unwrap()
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&locked_vault, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let opened = VaultMcpService::open_for_dir(&app2);
+    assert!(
+        opened.is_ok(),
+        "MCP startup must succeed on TCC-denied vault so initialize/tools/list still work"
+    );
+    let (svc2, _sess2) = opened.unwrap();
+    let call_res = svc2.wiki_index(&McpWikiIndexArgs::default());
+    std::fs::set_permissions(&locked_vault, std::fs::Permissions::from_mode(orig_mode)).unwrap();
+    if let Err(err) = call_res {
+        assert_eq!(err, VaultError::PermissionDenied);
+        assert_eq!(err.code(), "vault_permission_denied");
     }
 }

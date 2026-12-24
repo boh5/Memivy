@@ -201,17 +201,27 @@ pub fn retry_turn(
     }
     let mut db = store.state_db().connect()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (conv_id, status, protocol_json): (String, String, String) = tx
+    let (conv_id, status, error_code, protocol_json): (String, String, Option<String>, String) = tx
         .query_row(
-            "SELECT m.conversation_id, m.status, t.protocol_messages
+            "SELECT m.conversation_id, m.status, m.error_code, t.protocol_messages
              FROM messages m JOIN turns t ON t.id = m.turn_id
              WHERE m.turn_id=?1 AND m.role='assistant'",
             [turn_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
         .ok_or(VaultError::Unavailable)?;
-    if status == "complete" {
+    if matches!(status.as_str(), "complete" | "processing")
+        || error_code.as_deref() == Some("changes_undone")
+    {
+        return Err(VaultError::Conflict);
+    }
+    let has_undone_ops: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ops WHERE turn_id=?1 AND status='undone')",
+        [turn_id],
+        |r| r.get(0),
+    )?;
+    if has_undone_ops {
         return Err(VaultError::Conflict);
     }
     // Reconstruct durable checkpointed assistant text so partial uncheckpointed stream chunks
@@ -640,17 +650,39 @@ pub(crate) fn load_turn_lint_payload(
     Ok(Some((conv_id, payload)))
 }
 
-pub(crate) fn update_turn_lint_payload_unconditional(
+/// Atomically mark applied Lint finding IDs inside a `BEGIN IMMEDIATE` transaction
+/// re-reading the latest `turns.lint_findings_json` to prevent RMW races.
+pub(crate) fn mark_lint_findings_applied(
     store: &VaultStore,
     turn_id: &str,
-    payload: &LintTurnPayload,
+    applied_ids: &[String],
 ) -> Result<()> {
-    let encoded = serde_json::to_string(payload).map_err(|_| VaultError::Invalid)?;
-    let db = store.state_db().connect()?;
-    db.execute(
+    let mut db = store.state_db().connect()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT lint_findings_json FROM turns WHERE id=?1",
+            [turn_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(json_str) = existing else {
+        return Err(VaultError::Unavailable);
+    };
+    let mut payload: LintTurnPayload =
+        serde_json::from_str(&json_str).map_err(|_| VaultError::Integrity)?;
+    for stored in &mut payload.findings {
+        if applied_ids.iter().any(|id| id == &stored.finding.id) {
+            stored.finding.status = super::lint::LintFindingStatus::Applied;
+        }
+    }
+    let encoded = serde_json::to_string(&payload).map_err(|_| VaultError::Invalid)?;
+    tx.execute(
         "UPDATE turns SET lint_findings_json=?2 WHERE id=?1",
         params![turn_id, encoded],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -923,6 +955,21 @@ fn resolve_single_citation(
                     edited_since_cited: edited,
                 }
             }
+            Err(VaultError::CloudFileUnavailable) => {
+                let rel_path = store
+                    .cache_db()
+                    .resolve_wiki_path_by_id(&cit.target_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| cit.cited_rel_path.clone());
+                ResolvedMessageCitation {
+                    kind: RecordKind::Wiki,
+                    target_id: cit.target_id.clone(),
+                    rel_path,
+                    available: true,
+                    edited_since_cited: false,
+                }
+            }
             Err(_) => ResolvedMessageCitation {
                 kind: RecordKind::Wiki,
                 target_id: cit.target_id.clone(),
@@ -939,6 +986,21 @@ fn resolve_single_citation(
                 available: true,
                 edited_since_cited: false,
             },
+            Err(VaultError::CloudFileUnavailable) => {
+                let rel_path = store
+                    .cache_db()
+                    .resolve_raw_path_by_id(&cit.target_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| cit.cited_rel_path.clone());
+                ResolvedMessageCitation {
+                    kind: RecordKind::Raw,
+                    target_id: cit.target_id.clone(),
+                    rel_path,
+                    available: true,
+                    edited_since_cited: false,
+                }
+            }
             Err(_) => ResolvedMessageCitation {
                 kind: RecordKind::Raw,
                 target_id: cit.target_id.clone(),

@@ -157,3 +157,66 @@ fn stdio_server_exposes_four_wiki_tools_captures_raw_and_drains_on_update() {
     );
     let _sessions = guard.wait_for_sessions().unwrap();
 }
+
+#[test]
+fn stdio_handshake_succeeds_when_disabled_and_never_creates_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app-disabled");
+    let vault_dir = dir.path().join("untouched-vault");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    VaultConfig {
+        vault_path: vault_dir.clone(),
+    }
+    .save(&app_dir)
+    .unwrap();
+    locks::set_mcp_enabled(&app_dir, false).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_memivy-mcp"))
+        .env("MEMIVY_DATA_DIR", &app_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "diag-test", "version": "0.1.0"}
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "memivy");
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let listed = rpc(&mut stdin, &mut stdout, 2, "tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 4);
+    assert!(!vault_dir.exists());
+
+    let call = rpc(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "tools/call",
+        json!({"name": "wiki_index", "arguments": {}}),
+    );
+    assert_eq!(call["result"]["isError"], json!(true));
+    assert_eq!(call["result"]["structuredContent"]["code"], "mcp_disabled");
+    assert!(!vault_dir.exists());
+
+    drop(stdin);
+    let _ = child.wait();
+}
