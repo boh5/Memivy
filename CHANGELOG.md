@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- **Plain local Markdown folder (replaces vector RAG)**: Memories and original captures now live as portable Markdown files in a local folder (default `~/Memivy`), readable and editable anytime in Finder, Obsidian, or any editor, with disposable local full-text search and zero 640 MB local embedding model download.
+- **Originals inbox & auto/manual organization**: Every capture, voice note, import, and MCP note is saved immediately as an immutable original. Auto-organization runs on a short coalescing window by default (with 1-click undo) and can be turned off in **Settings → AI & models** to organize in batches on demand.
+- **Interactive Library Checkup**: Trigger a checkup from the library or a collection to detect duplicates, contradictions, long pages, and stale notes. Review diffs and evidence in discussion, select which proposals to apply (merges unchecked by default), and undo in one click.
+- **External-edit safety & portable ZIP backups**: External Markdown edits are detected automatically with a 3-way conflict modal when you have an open editing draft. Backups export and restore portable ZIP snapshots of your Markdown folder.
+- **4-tool local MCP server**: External AI assistants now use `wiki_index`, `wiki_read`, `wiki_search`, and `memory_capture` over local stdio to browse your memory catalog, search, read full pages, and capture new originals.
+
+**Upgrading from 0.1.2–0.1.14**: Memivy keeps your existing `memivy.db` untouched on startup and prompts for a lossless offline migration (zero AI calls) into the new Markdown folder, archiving the original database to `~/Library/Application Support/com.memivy.app/legacy/`. After updating, reconnect Memivy's MCP server and send the updated setup prompt once so connected assistants load the 4-tool interface.
+
 ## 0.1.14
 
 - Return specific field-level validation diagnostics when an Agent tool call uses invalid arguments, helping models recover on the next step instead of retrying blindly.

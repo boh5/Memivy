@@ -1,8 +1,7 @@
 //! Fixed speech model manifest in the user-wide Memivy model cache.
-use crate::embedding::{
-    ModelDescriptor, Result,
-    cache::{download_file, model_cache_root, verify},
-    lock, private_dir,
+use crate::{
+    fs_util::{lock, private_dir},
+    model_cache::{ModelDescriptor, Result, download_file, model_cache_root, verify},
 };
 use std::{fs, path::PathBuf};
 pub const MODELS: [ModelDescriptor; 2] = [
@@ -144,12 +143,10 @@ mod tests {
         assert!(transcript("<asr_text>hello<|im_end|>").is_err());
     }
     #[test]
-    fn speech_and_embedding_share_the_product_cache() {
+    fn speech_uses_the_product_model_cache() {
         assert_eq!(
             SpeechCache::for_user().unwrap().root,
-            crate::embedding::cache::HfModelCache::for_user()
-                .unwrap()
-                .root
+            crate::model_cache::model_cache_root().unwrap()
         );
     }
     #[test]

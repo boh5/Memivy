@@ -107,6 +107,7 @@ macro_rules! dispatch {
                     .build()
                     .map_err(|_| ProbeError::Configuration)?
                     .completion_model(&config.model)
+                    .with_prompt_caching()
                     .$method($request)
                     .await
             }

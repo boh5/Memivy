@@ -65,7 +65,7 @@ test('library keyword search waits for IME, retains filters, and opens the match
   assert(!f.text(view.tree).includes('Original result'));
   timer(); await f.settle();
   const query = f.calls.filter(call => call.name === 'library_query').at(-1).args.query;
-  assert.equal(query.query, '中文'); assert.equal(query.keyword_only, true);
+  assert.equal(query.query, '中文'); assert.equal('keyword_only' in query, false);
   assert.equal(query.collection_id, 'scope'); assert.equal(query.origin, 'user');
   const result = f.find(view, node => node.props['data-record'] === 'memory:a');
   assert(f.nodes(result).some(node => node.type === Highlight && node.props.query === '中文'));

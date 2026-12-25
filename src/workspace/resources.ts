@@ -18,19 +18,20 @@ const keyOf = (key: unknown) => {
 export function dependencies(name: string, args: Record<string, unknown> = {}): Dependency[] | undefined {
   const record = keyOf(args.key);
   switch (name) {
-    case "activity_summary": case "activity_records": return [{domain:"memory"}];
-    case "library_detail": return [{domain:"memory",entity:record}];
+    case "activity_summary": case "activity_records": return [{domain:"memory"},{domain:"raw"}];
+    case "vault_info": return [{domain:"vault"},{domain:"memory"},{domain:"raw"}];
+    case "raw_list": return [{domain:"raw"},{domain:"memory"},{domain:"vault"}];
+    case "library_detail": return [{domain:"memory",entity:record},{domain:"vault"}];
     case "library_query":
-      return [{domain:"memory"},{domain:"navigation"},{domain:"collection"},{domain:"search"}];
+      return [{domain:"memory"},{domain:"navigation"},{domain:"collection"},{domain:"search"},{domain:"vault"}];
     case "library_projects":
-      return [{domain:"memory"},{domain:"navigation"},{domain:"collection"}];
-    case "library_topics": return [{domain:"discussion"},{domain:"collection"}];
+      return [{domain:"memory"},{domain:"navigation"},{domain:"collection"},{domain:"vault"}];
+    case "library_topics": return [{domain:"discussion"},{domain:"collection"},{domain:"vault"}];
     case "discussion_messages":
       return [{domain:"discussion",entity:String(args.topicId ?? args.id ?? "*")}];
-    case "navigation_collections": return [{domain:"collection"},{domain:"memory"}];
+    case "navigation_collections": return [{domain:"collection"},{domain:"memory"},{domain:"vault"}];
     case "navigation_record": return [{domain:"navigation",entity:record},{domain:"collection"},{domain:"memory",entity:record}];
     case "memory_receipts": return [{domain:"memory",entity:record},{domain:"collection"}];
-    case "collection_agent_changes": return [{domain:"collection",entity:String(args.collectionId)},{domain:"memory"}];
     case "memory_related": return [{domain:"memory"},{domain:"collection"},{domain:"navigation"}];
     case "workspace_settings": return [{domain:"settings"}];
     default: return undefined;
@@ -137,8 +138,10 @@ export function useResourceBridge(onError: (error: unknown) => void) {
 const mutations = new Set([
   "library_edit","library_action","library_rebuild","import_apply",
   "discussion_open","discussion_submit","discussion_retry","discussion_cancel","discussion_undo","discussion_save_text",
-  "collection_accept_recommendation","cleanup_save",
   "navigation_pin","navigation_collect","navigation_save_collection","navigation_archive_collection",
+  "vault_pick_folder","vault_migrate_legacy",
+  "raw_compile","raw_skip","raw_trash",
+  "lint_start","lint_apply",
 ]);
 export async function resourceCall<T>(name: string, args?: Record<string,unknown>): Promise<T> {
   const deps = dependencies(name,args);

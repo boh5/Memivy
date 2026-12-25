@@ -10,6 +10,8 @@
   "sourceDiscussion": "Saved during discussion",
   "sourceConclusion": "Confirmed discussion conclusion",
   "sourceCapture": "Original capture",
+  "sourceVoice": "Voice note",
+  "sourceAgent": "External AI app",
   "languageChinese": "简体中文",
   "languageEnglish": "English",
   "sourceImported": "Imported file: {{name}}"

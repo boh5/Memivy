@@ -1,6 +1,6 @@
 // Build self-contained sidecars; never include local runtime data or config.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, copyFileSync, chmodSync } from 'node:fs';
+import { mkdirSync, copyFileSync, chmodSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { withRustPath } from './rust-env.mjs';
@@ -11,7 +11,7 @@ if (process.platform !== 'darwin' || process.arch !== 'arm64' ||
   throw new Error('Memivy requires an Apple Silicon Mac.');
 }
 const debug = process.argv.includes('--debug') || process.env.TAURI_ENV_DEBUG === 'true';
-const names = ['memivy-mcp', 'memivy-embedding', 'memivy-speech'];
+const names = ['memivy-mcp', 'memivy-speech'];
 // One dependency graph lets Cargo share features and schedule independent crates.
 const args = ['build', '--bins', '--locked', '--offline', '--message-format=json-render-diagnostics',
   ...names.flatMap(name => ['-p', name])];
@@ -40,3 +40,4 @@ for (let i = 0; i < names.length; i++) {
   copyFileSync(executables[i], binary);
   chmodSync(binary, 0o755);
 }
+rmSync(path.join(folder, 'memivy-embedding-aarch64-apple-darwin'), { force: true });

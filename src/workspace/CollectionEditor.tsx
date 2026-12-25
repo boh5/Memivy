@@ -16,8 +16,8 @@ export default function CollectionEditor({ value, onSaved, onClose }: {
     if (lock.current || !name.trim()) return;
     lock.current = true; setBusy(true); setError("");
     try {
-      await call("navigation_save_collection", { id: id.current, name: name.trim(), description: description.trim(), expected: value?.revision ?? null });
-      onSaved(id.current);
+      const savedId = await call<string | void>("navigation_save_collection", { id: id.current, name: name.trim(), description: description.trim(), expected: value?.revision ?? null });
+      onSaved(typeof savedId === "string" && savedId ? savedId : id.current);
     } catch (e) { setError(errorText(e)); }
     finally { lock.current = false; setBusy(false); }
   }

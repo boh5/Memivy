@@ -1,12 +1,12 @@
 [workspace]
-members = ["crates/memivy-core", "crates/memivy-mcp", "crates/memivy-embedding", "crates/memivy-speech", "src-tauri"]
+members = ["crates/memivy-core", "crates/memivy-mcp", "crates/memivy-speech", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
 license = "MIT"
 authors = ["Huang Bo"]
 repository = "https://github.com/boh5/memivy"
-version = "0.1.14"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 
@@ -20,10 +20,6 @@ tempfile = "3"
 
 [profile.dev]
 debug = 1
-
-# Keep full-scan vector arithmetic representative in native development QA.
-[profile.dev.package.sqlite-vec]
-opt-level = 3
 
 [profile.dev.package.rubato]
 opt-level = 3

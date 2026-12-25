@@ -72,6 +72,8 @@ const api = {
     if(name==='navigation_collections') return [];
     if(name==='navigation_record') return {pinned:false,collections:[]};
     if(name==='library_topics' || name==='library_projects' || name==='library_agent_changes') return [];
+    if(name==='vault_info') return {path:'~/Memivy',wiki_count:2,raw_count:2,pending_count:0,last_lint_at:null,synced_folder_kind:'none',tcc_protected:false,legacy_db_status:'none',legacy_counts:null,obsolete_embedding_cache_bytes:0};
+    if(name==='raw_list') return {items:[],next_offset:null,pending_count:0};
     if(name==='workspace_settings') return {configured:true};
     if(name==='library_detail') return {key:args.key,state:'active',title:args.key.id,body:'test',current:{id:'v-'+args.key.id,capture_ids:[],created_at:1,actor:'user'},history:[],sources:[]};
     if(name==='library_action') return {action:'undo'};

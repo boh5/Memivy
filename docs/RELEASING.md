@@ -82,8 +82,9 @@ Commit the release changes, merge them into `main`, and wait for CI to pass.
 After local artifact validation and successful CI on `main`, create the annotated
 release tag as described below. The normal tagged release workflow verifies and
 packages that exact commit before publishing. Its disposable macOS runner also
-checks upgrading the signed 0.1.6 baseline, including schema-2 migration, saved
-material, drafts, settings and restart. This automated check does not establish
+checks upgrading the signed 0.1.6 baseline into the local Markdown Vault, including
+non-destructive startup, lossless migration, archived backup, saved material, drafts,
+settings, restart, and 4-tool MCP serving. This automated check does not establish
 interactive Gatekeeper, permission or in-app updater acceptance. Keep those
 results separate from package verification.
 
@@ -154,18 +155,16 @@ Installation and restart always require a user action. Downloaded updates are
 kept in memory until the app exits. Users on a release without the updater must
 manually install an updater-enabled release once. The DMG remains the fallback.
 
-## Database compatibility
+## Storage & legacy upgrade compatibility
 
-The first public release, 0.1.2, uses schema 1. Pre-release development databases
-with other schema numbers are unsupported.
+Since `0.2.0`, Memivy stores user memories and originals as plain Markdown files
+in a portable local folder (default `~/Memivy`), keeping disposable FTS5 search
+cache, conversations, drafts, and 2PC undo history under
+`~/Library/Application Support/com.memivy.app/vaults/<vault_id>/`.
 
-Leave the shipped `migrations/memory/001_initial.sql` unchanged. Add later database
-changes as migrations starting at schema 2 and append them to `MIGRATIONS` in
-`crates/memivy-core/src/memory/migrations.rs`. Scripts contain transactional SQL;
-the runner owns the transaction and `user_version`. Test backup and recovery with
-each change. Startup backs up to the library's private `recovery/` directory before
-running missing migrations together in one transaction. Backup or migration
-failure stops startup without resetting the library. Unchanged schemas do not
-create migration backups. Older supported backups migrate on a private copy;
-the original remains unchanged. MCP never performs startup migrations. Downgrading the app may require restoring a backup compatible with the
-older version.
+Users upgrading from `0.1.2`–`0.1.14` (SQLite schema 1–3 `memivy.db`) keep their
+original database untouched until they confirm the built-in lossless migration.
+Migration copies memories, originals, collections, pins, version history, trash,
+conversations, and drafts into the new Markdown folder offline (zero AI calls) and
+archives the original `memivy.db` into `~/Library/Application Support/com.memivy.app/legacy/`.
+Downgrading to `0.1.x` requires restoring an archived `0.1.x` database backup.

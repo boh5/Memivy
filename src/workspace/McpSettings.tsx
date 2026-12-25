@@ -8,6 +8,7 @@ import {useNotice} from "../i18n/react";
 
 type McpState = { enabled: boolean; executable_available: boolean; configuration: string | null; setup_prompt: string | null };
 type Diagnostic = { server_version: string; protocol_version: string; tools: string[]; enabled: boolean; scope: "local_stdio_only" };
+export const EXPECTED_MCP_TOOLS = ["memory_capture", "wiki_index", "wiki_read", "wiki_search"] as const;
 type CopyKind = "prompt" | "configuration";
 type Work = CopyKind | "switch" | "diagnose";
 
@@ -145,10 +146,15 @@ export default function McpSettings({ onBusyChange }: { onBusyChange?: (busy: bo
         {busy === "diagnose" ? t('mcp.checkingLocal') : t('mcp.checkLocal')}
       </button>
     </div>
-    {diagnostic && <div className="settings-result" role="status">
-      {t('mcp.diagnosticPassed',{count:diagnostic.tools.length})}
-      <p>{diagnostic.enabled ? t('mcp.diagnosticEnabled') : t('mcp.diagnosticDisabled')}</p>
-    </div>}
+    {diagnostic && (
+      <div className="settings-result" role="status">
+        {t("mcp.diagnosticPassed", { count: diagnostic.tools.length })}
+        <p>{diagnostic.enabled ? t("mcp.diagnosticEnabled") : t("mcp.diagnosticDisabled")}</p>
+        {!EXPECTED_MCP_TOOLS.every((tool) => diagnostic.tools.includes(tool)) && (
+          <p>{t("mcp.diagnosticToolsUnexpected")}</p>
+        )}
+      </div>
+    )}
     <ErrorNotice text={diagnosticError} />
     <p className="field-help">{t('mcp.diagnosticScope')}</p>
   </section>;
