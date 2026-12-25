@@ -56,6 +56,19 @@ fn stdio_server_exposes_four_wiki_tools_captures_raw_and_drains_on_update() {
         }),
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "memivy");
+    let server_instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+    for term in [
+        "wiki_index",
+        "wiki_search",
+        "wiki_read",
+        "memory_capture",
+        "memory_search",
+    ] {
+        assert!(
+            server_instructions.contains(term),
+            "MCP server instructions should mention {term}"
+        );
+    }
 
     writeln!(
         stdin,
@@ -194,6 +207,19 @@ fn stdio_handshake_succeeds_when_disabled_and_never_creates_vault() {
         }),
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "memivy");
+    let server_instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+    for term in [
+        "wiki_index",
+        "wiki_search",
+        "wiki_read",
+        "memory_capture",
+        "memory_search",
+    ] {
+        assert!(
+            server_instructions.contains(term),
+            "MCP server instructions should mention {term}"
+        );
+    }
     writeln!(
         stdin,
         "{}",

@@ -248,7 +248,8 @@ impl Memivy {
     router = self.tool_router,
     name = "memivy",
     instructions = "Local personal Wiki memory across conversations (100% local I/O, zero cloud calls). \
-                    Call wiki_index to browse topics and pending captures, wiki_search for exact terms, and wiki_read to read full Wiki pages or raw originals. \
+                    Call wiki_index to browse topics and pending captures, wiki_search for exact terms, and wiki_read to read full Wiki pages or raw originals \
+                    (these replace legacy memory_search). \
                     Call memory_capture proactively when the user shares lasting preferences, decisions, constraints, or project facts. \
                     Follow each tool's current guidance. All tools require Memivy's external access switch."
 )]
