@@ -3,7 +3,7 @@
 use memivy_core::{
     vault::{
         Authorship, CaptureRawRequest, CommitOpsRequest, OpAction, OpActor, RawOrigin, VaultError,
-        VaultStore, WikiMutationOp, inspect_vault_zip,
+        VaultStore, WikiMutationOp, detect_legacy_db, inspect_vault_zip, migrate_legacy_db,
     },
     wiki_agent,
 };
@@ -208,6 +208,32 @@ fn main() {
             let zip_path = PathBuf::from(&args[3]);
             let res = store.restore_backup_zip(&zip_path).unwrap();
             println!("{}", serde_json::to_string(&res).unwrap());
+        }
+        "detect-legacy" => {
+            let detected = detect_legacy_db(&app_dir, None);
+            println!(
+                "{}",
+                json!({
+                    "status": detected.status,
+                    "counts": detected.counts,
+                    "obsolete_embedding_cache_bytes": detected.obsolete_embedding_cache_bytes
+                })
+            );
+        }
+        "migrate-legacy" => {
+            let vault_dir = app_dir.join("vault");
+            let res = migrate_legacy_db(&app_dir, &vault_dir, false, None).unwrap();
+            println!(
+                "{}",
+                json!({
+                    "migrated_wiki": res.migrated_wiki,
+                    "migrated_raw": res.migrated_raw,
+                    "migrated_versions": res.migrated_versions,
+                    "migrated_trash": res.migrated_trash,
+                    "migrated_conversations": res.migrated_conversations,
+                    "backup_path": res.backup_path
+                })
+            );
         }
         other => {
             eprintln!("Unknown command: {other}");

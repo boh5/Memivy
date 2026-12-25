@@ -20,10 +20,10 @@ Press a shortcut and speak or type. Memivy captures your ideas and helps refine 
 
 - **Start with a shortcut**: Speak or type whenever you have an idea to remember.
 - **Pick up where you left off**: Memivy draws on your past memories as you talk, remembering new ideas and changes in your thinking.
-- **Find memories in your own words**: Describe what you remember to find related thoughts and records, even when you've forgotten the exact wording.
-- **Choose your own model (BYOM)**: Connect your preferred AI model service and keep the same memory library when you switch models.
-- **Stored on your Mac**: Your memories and conversations are stored on your Mac. No Memivy account is required.
-- **Let other AI assistants use your memories**: Through MCP, other AI assistants can save and search memories in Memivy.
+- **Plain local Markdown folder**: Your memories and original notes live as standard Markdown files on your Mac (default `~/Memivy`), readable anytime in Finder, Obsidian, or any editor, with no account required.
+- **Automatic or manual organization**: New notes are saved instantly to **Originals** and organized automatically by default—or turn auto-organize off and batch-organize whenever you like, plus run **Library checkup** to review duplicates and conflicts.
+- **Choose your own model (BYOM)**: Connect your preferred AI model service and keep the same memory folder when you switch models.
+- **Let other AI assistants use your memories**: Through local MCP (4 memory tools), other AI assistants can browse your index, search, read memories, and save new originals.
 
 ## Get started
 
@@ -63,19 +63,9 @@ Have your provider’s API address, model ID, and API key ready. Choose a model 
 
 Your model provider handles API usage and billing.
 
-### 3. Enable local search and voice input
+### 3. Enable local voice input (optional)
 
-Return to **Settings → AI & models** to enable these local features. Keep Memivy open during the first download. Once downloaded, both features run on your Mac.
-
-#### Semantic search
-
-Find related memories without remembering the exact words. Download the 640 MB model on first use; the demo shows it already downloaded.
-
-![Enable local semantic search](docs/media/en/search.gif)
-
-1. Open **Semantic search** and choose **On this Mac**.
-2. Click **Download and enable**, then **Confirm and start**.
-3. Wait for the model download and search preparation to finish.
+Return to **Settings → AI & models** to enable local voice input if you want to dictate notes. Keep Memivy open during the first download. Once downloaded, speech recognition runs completely on your Mac. No separate local embedding model download is needed anymore.
 
 #### Voice input
 
@@ -111,30 +101,30 @@ The original text is saved locally and becomes searchable immediately, even with
 
 To bring selected memories into any AI chat, click **Copy for AI** in the memory list or a memory's menu. Choose memories, preview and edit their full text, then copy it with source references. You can also use **Summarize background** with your configured AI model. The preview is saved locally as a draft; it does not change your memories. If a source changes or is deleted, review your selection and reload the preview before copying.
 
-Through MCP, your other AI assistants can save and search memories in Memivy. They write a title and an organized memory, with the original words available in its sources. The other app must support local MCP servers (stdio). The setup prompt enables proactive use across chats. Memivy's MCP tools provide the current guidance on what to save and how to write it.
+Through MCP, your other AI assistants can browse your memory catalog, search, read full memories, and capture new originals. The other app must support local MCP servers (stdio). The setup prompt enables proactive use across chats.
 
 ![Connect other AI apps: enable access, copy the setup prompt, and give it to your agent](docs/media/en/mcp.gif)
 
-1. Open **Settings → External access** and turn on **Allow other AI apps to save and search memories**.
+1. Open **Settings → External access** and turn on **Allow other AI apps to read and save memories**.
 2. Click **Copy setup prompt** and send it to the assistant you want to connect. The prompt asks it to add this Mac’s MCP configuration and add a short Memivy section to its global instructions.
-3. Follow the assistant’s reconnect or restart instructions. In a new chat, verify that `memory_capture` and `memory_search` are available, a read-only search succeeds, and the assistant has loaded the Memivy section.
+3. Follow the assistant’s reconnect or restart instructions. In a new chat, verify that all 4 tools (`wiki_index`, `wiki_read`, `wiki_search`, and `memory_capture`) are available, a read-only catalog lookup succeeds, and the assistant has loaded the Memivy section.
 
 For manual setup, expand **Manual configuration** to copy the MCP settings. Copy the Memivy section from **View setup prompt** into the global instruction file or setting your assistant uses for your account, then follow step 3.
 
-If you connected Memivy before 0.1.12, use the new setup prompt once to replace its older global instructions. For later updates, reconnect and refresh any cached tool definitions so your assistant gets the latest guidance. If you move Memivy, use a fresh copy of the prompt to update the executable path.
+If you connected Memivy before 0.2.0, reconnect your MCP server to refresh cached tool definitions and send the updated setup prompt once so your assistant loads the 4-tool guidance. If you move Memivy, use a fresh copy of the prompt to update the executable path.
 
 To stop access, turn off the switch in Memivy's **External access** settings.
 
 ## Back up, update, and uninstall
 
-Your library and settings are in `~/Library/Application Support/com.memivy.app/`; downloaded models are in `~/Library/Caches/com.memivy.app/models/`.
+Your memories and originals live in `~/Memivy` by default (configurable in **Settings → Data & storage**). App settings, discussions, and search cache live in `~/Library/Application Support/com.memivy.app/`, and downloaded voice models live in `~/Library/Caches/com.memivy.app/models/`.
 
 <details>
 <summary>Back up and restore</summary>
 
-Open **Settings → Data & storage** and click **Create backup**. Backups include memories, conversations, drafts, original inputs, version history, and Trash. They exclude API keys, model settings, downloaded models, and temporary recordings.
+Open **Settings → Data & storage** and click **Create backup** to export a portable ZIP archive. Backups include your memories, original notes, and collections, and exclude conversations, Trash, API keys, model settings, and downloaded models.
 
-To restore, click **Choose backup**, review its contents, and confirm. Memivy backs up the current library first, then replaces it with the selected backup and restarts. Model settings and the MCP switch keep their current values.
+To restore, click **Choose backup**, review its contents, and confirm. Memivy backs up your current folder first, then replaces it with the selected backup and restarts. Model settings and the MCP switch keep their current values.
 
 </details>
 
