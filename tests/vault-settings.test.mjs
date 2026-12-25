@@ -101,7 +101,9 @@ test('VaultSettings offers conditional legacy library import with cache cleanup 
   assert(f.text(view.tree).includes('Previous Memivy library found'));
   assert(f.text(view.tree).includes('640'));
   const checkbox = f.find(view, n => n.type === 'input' && n.props.type === 'checkbox');
-  assert.equal(checkbox.props.checked, true);
+  assert.equal(checkbox.props.checked, false);
+  checkbox.props.onChange({ target: { checked: true } });
+  await f.settle();
   f.find(view, n => n.type === 'button' && f.text(n) === 'Import from previous library').props.onClick();
   await f.settle();
   const call = f.calls.find(c => c.name === 'vault_migrate_legacy');

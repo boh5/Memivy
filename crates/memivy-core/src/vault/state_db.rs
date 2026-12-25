@@ -539,7 +539,7 @@ impl StateDb {
         let db = self.connect()?;
         let mut stmt = db.prepare(
             "SELECT op_id, request_id, batch_id, turn_id, actor, action, status, summary, raw_ids_json, touched_paths_json, created_at
-             FROM ops WHERE turn_id = ?1 ORDER BY created_at ASC, op_id ASC",
+             FROM ops WHERE turn_id = ?1 AND action != 'undo' ORDER BY created_at ASC, op_id ASC",
         )?;
         let rows = stmt
             .query_map([turn_id], row_to_op_receipt)?

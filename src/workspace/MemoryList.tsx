@@ -270,7 +270,7 @@ export default function MemoryList({
           {trash && result.items.length > 0 && (
             <button
               type="button"
-              className="quiet danger-text"
+              className="list-checkup-button danger-text"
               disabled={emptyingTrash}
               onClick={() => setEmptyTrashOpen(true)}
             >

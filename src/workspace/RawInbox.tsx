@@ -168,7 +168,7 @@ export default function RawInbox({
     }
     await runAction("compile", async () => {
       const result = await call<RawCompileResult>("raw_compile", { rawIds: rawIds ?? null });
-      await expireQueries(["raw_list", "vault_info", "library_query"]);
+      await expireQueries(["raw_list", "library_query"]);
       setReload((v) => v + 1);
       onChanged();
       if (result.topic) {
@@ -182,7 +182,7 @@ export default function RawInbox({
   async function skip(rawId: string, skipValue: boolean) {
     await runAction("skip", async () => {
       await call("raw_skip", { rawId, skip: skipValue });
-      await expireQueries(["raw_list", "vault_info"]);
+      await expireQueries(["raw_list"]);
       setReload((v) => v + 1);
       onChanged();
     });
@@ -196,7 +196,7 @@ export default function RawInbox({
       });
       setTrashConfirm(null);
       setSelectedId(null);
-      await expireQueries(["raw_list", "vault_info", "library_query"]);
+      await expireQueries(["raw_list", "library_query"]);
       setReload((v) => v + 1);
       onChanged();
       notify(
@@ -252,8 +252,8 @@ export default function RawInbox({
           <Icon name="search" size={15} />
           <input
             type="search"
-            aria-label={t("list.search")}
-            placeholder={t("list.search")}
+            aria-label={t("originals.searchPlaceholder")}
+            placeholder={t("originals.searchPlaceholder")}
             value={search}
             maxLength={512}
             onChange={(e) => setSearch(e.target.value)}

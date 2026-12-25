@@ -549,6 +549,7 @@
     "title": "原话流",
     "aria": "原话列表",
     "detailAria": "原话详情",
+    "searchPlaceholder": "搜索原话",
     "subtitle": "保存快捷记录、语音、导入和外部 AI 的原始表达，永不被自动改写",
     "compileAll": "全部整理 ({{count}})",
     "compiling": "整理中…",

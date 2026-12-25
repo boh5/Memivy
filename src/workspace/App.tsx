@@ -736,7 +736,11 @@ export default function App() {
               setSettingsOpen(true);
             }}
             onChanged={() => {
-              void expireQueries(["vault_info", "library_query"]).then(() => refresh());
+              void expireQueries(["vault_info", "library_query"])
+                .then(() => call<VaultInfo>("vault_info"))
+                .then((updated) => setVaultInfo(updated))
+                .catch(() => {})
+                .finally(() => refresh());
             }}
           />
         ) : (

@@ -250,3 +250,49 @@ test('Sidebar badge, MemoryList inline pending strip, and Trash Empty action beh
   await f.settle();
   assert.deepEqual(structuredClone(f.calls.find(c => c.name === 'library_action').args), { action: { action: 'empty_trash' } });
 });
+
+test('Compiling inside RawInbox immediately refreshes App vaultInfo and clears the sidebar pending badge', async t => {
+  const f = workspaceFixture(t, { native: true });
+  let pending = 1;
+  f.overrides.workspace_settings = async () => ({ configured: true });
+  f.overrides.vault_info = async () => ({
+    path: '/Users/bo/Memivy',
+    wiki_count: pending ? 2 : 3,
+    raw_count: 3,
+    pending_count: pending,
+    last_lint_at: null,
+    synced_folder_kind: 'none',
+    tcc_protected: false,
+    legacy_db_status: 'none',
+    legacy_counts: null,
+    obsolete_embedding_cache_bytes: 0,
+  });
+  f.overrides.raw_list = async () => ({
+    items: pending ? [makeItems()[0]] : [],
+    next_offset: null,
+    pending_count: pending,
+  });
+  f.overrides.raw_compile = async () => {
+    pending = 0;
+    return { topic: null, receipt: { request_id: 'r-comp', status: 'applied' }, compiled_count: 1, remaining_pending: 0 };
+  };
+
+  const App = f.load('src/workspace/App.tsx').default;
+  const WorkspaceSidebar = f.load('src/workspace/WorkspaceSidebar.tsx').default;
+  const RawInbox = f.load('src/workspace/RawInbox.tsx').default;
+  const app = f.mount(App);
+  await f.settle();
+  assert.equal(f.find(app, n => n.type === WorkspaceSidebar).props.pendingCount, 1);
+
+  f.find(app, n => n.type === WorkspaceSidebar).props.onOriginals();
+  await f.settle();
+  const inboxProps = f.find(app, n => n.type === RawInbox).props;
+  const inbox = f.mount(RawInbox, inboxProps);
+  await f.settle();
+  f.find(inbox, n => n.props['data-raw-id'] === 'raw-pending').props.onClick();
+  await f.settle();
+  f.find(inbox, n => n.type === 'button' && f.text(n) === 'Organize into memory').props.onClick();
+  await f.settle();
+
+  assert.equal(f.find(app, n => n.type === WorkspaceSidebar).props.pendingCount, 0);
+});

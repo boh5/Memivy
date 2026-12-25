@@ -1335,6 +1335,8 @@ async fn vault_migrate_legacy(
         layout::ensure_dev_not_touching_prod(&target, &home)?;
     }
 
+    // Dev/QA instances must NEVER delete the shared production model cache.
+    let allow_clean_embedding_cache = clean_obsolete_embedding_cache && !is_dev;
     // Per #32 critic handoff note: pause watcher and acquire exclusive MCP + write gates
     // before running `migrate_legacy_db()`, then reopen/reload `VaultStore` cleanly.
     state.pause_watcher();
@@ -1342,7 +1344,7 @@ async fn vault_migrate_legacy(
     let migrated = blocking(move || {
         let _mcp_gate = locks::mcp_root_lock(&app_dir, true)?;
         let _write_gate = locks::vault_write_lock(&local_dir, locks::VAULT_WRITE_LOCK_TIMEOUT)?;
-        let res = migrate_legacy_db(&app_dir, &target, clean_obsolete_embedding_cache, None)?;
+        let res = migrate_legacy_db(&app_dir, &target, allow_clean_embedding_cache, None)?;
         drop(_write_gate);
         drop(_mcp_gate);
         let reopened = VaultStore::open(&app_dir, Some(&target), is_dev)?;
@@ -2858,7 +2860,10 @@ async fn memory_receipts(
         let ops = store.page_history(&rel_path, 30)?;
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
-            if op.action == OpAction::Undo {
+            if op.action == OpAction::Undo
+                || op.request_id.starts_with("legacy-ver-")
+                || (op.actor != OpActor::Ai && op.action != OpAction::Import)
+            {
                 continue;
             }
             let changes = store.op_changes(&op.op_id).unwrap_or_default();
@@ -2871,8 +2876,12 @@ async fn memory_receipts(
             } else {
                 op.turn_id.clone()
             };
+            let mut receipt = map_op_receipt(&store, &op);
+            if op.action == OpAction::Import {
+                receipt.summary = None;
+            }
             out.push(UiMemoryReceipt {
-                receipt: map_op_receipt(&store, &op),
+                receipt,
                 logical_input_id,
                 record_after_version: record_after,
             });

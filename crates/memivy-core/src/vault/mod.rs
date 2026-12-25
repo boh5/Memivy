@@ -1838,7 +1838,11 @@ impl VaultStore {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let (synced_folder_kind, tcc_protected) =
             layout::detect_folder_environment(&self.vault_root, &home);
-        let legacy = detect_legacy_db(&self.app_dir, model_cache_dir);
+        let legacy = migrate_legacy::detect_legacy_db_with_cache(
+            &self.app_dir,
+            model_cache_dir,
+            !self.is_dev,
+        );
         Ok(VaultInfo {
             path: self.vault_root.to_string_lossy().into_owned(),
             vault_id: self.vault_id.clone(),

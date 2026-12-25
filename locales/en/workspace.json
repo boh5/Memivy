@@ -551,6 +551,7 @@
     "title": "Originals",
     "aria": "Original captures list",
     "detailAria": "Original capture detail",
+    "searchPlaceholder": "Search originals",
     "subtitle": "Unchanged notes from quick entry, voice, imports, and external AI",
     "compileAll": "Organize all ({{count}})",
     "compiling": "Organizing…",

@@ -24,7 +24,7 @@ export default function VaultSettings({
   const [info, setInfo] = useState<VaultInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [cleanCache, setCleanCache] = useState(true);
+  const [cleanCache, setCleanCache] = useState(false);
   const [error, setError] = useNotice();
   const [notice, setNotice] = useNotice();
   const lock = useRef(false);

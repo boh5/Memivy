@@ -1577,3 +1577,91 @@ fn qa_isolated_app_dir_preserves_production_default_vault() {
         false, &custom_qa, &home
     ));
 }
+
+#[test]
+fn qa_regressions_watcher_cross_process_mcp_turn_undo_receipts_and_dev_cache_safety() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app");
+    let vault_root = dir.path().join("vault");
+    let store = VaultStore::open(&app_dir, Some(&vault_root), true).unwrap();
+
+    // 1. Dev VaultStore::vault_info(None) must NEVER offer deletion of shared production model caches.
+    let info = store.vault_info(None).unwrap();
+    assert_eq!(info.obsolete_embedding_cache_bytes, 0);
+
+    // 2. turn_receipts(turn_id) excludes inverse `action == 'undo'` audit rows after undo_op().
+    let turn_id = Uuid::new_v4().to_string();
+    let rec = store
+        .apply_ops(&CommitOpsRequest {
+            request_id: Uuid::new_v4().to_string(),
+            batch_id: None,
+            turn_id: Some(turn_id.clone()),
+            actor: OpActor::Ai,
+            action: OpAction::Lint,
+            summary: "Refine note".into(),
+            raw_ids: vec![],
+            consume_draft_key: None,
+            ops: vec![WikiMutationOp::Create {
+                slug_hint: Some("turn-undo-test".into()),
+                title: "Turn Undo Test".into(),
+                summary: "Check turn receipts".into(),
+                collections: vec![],
+                pinned: false,
+                sources: vec![],
+                body: "Body text".into(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(store.turn_receipts(&turn_id).unwrap().len(), 1);
+    let undo_res = store.undo_op(&rec.op_id).unwrap();
+    assert!(undo_res.conflicts.is_empty());
+    let receipts_after = store.turn_receipts(&turn_id).unwrap();
+    assert_eq!(receipts_after.len(), 1);
+    assert_eq!(receipts_after[0].op_id, rec.op_id);
+    assert_eq!(receipts_after[0].action, OpAction::Lint);
+    assert_eq!(receipts_after[0].status, OpStatus::Undone);
+
+    // 3. Cross-process MCP capture (writes raw file + synchronously updates cache.db) still
+    //    triggers VaultWatcher::on_change because `ui_changes.seq` advanced!
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = hits.clone();
+    let watcher = store
+        .start_watcher(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+    let mcp_handle = VaultStore::open(&app_dir, Some(&vault_root), true).unwrap();
+    mcp_handle
+        .capture_raw(&CaptureRawRequest {
+            request_id: Some(Uuid::new_v4().to_string()),
+            text: "Captured by external MCP helper process.".into(),
+            origin: RawOrigin::Mcp,
+            source_app: "Codex".into(),
+            authorship: Authorship::User,
+            project: None,
+            session_uri: None,
+            file_name: None,
+            title: Some("MCP live sync".into()),
+            context: None,
+        })
+        .unwrap();
+    // Explicitly nudge watcher if FSEvents hasn't fired yet on a fast CI filesystem,
+    // verifying `sync_from_disk_internal` + `latest_ui_change_seq` detects the cross-process write.
+    watcher.trigger_rescan();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "VaultWatcher must invoke on_change when another process captures a raw note into cache.db"
+    );
+    drop(watcher);
+}

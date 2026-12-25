@@ -57,7 +57,7 @@ export default function WorkspaceSidebar({
           onClick={onLibrary}
         >
           <Icon name="book" />
-          <span>{t("nav.library")}</span>
+          {t("nav.library")}
         </button>
         {onOriginals && (
           <button
@@ -66,7 +66,7 @@ export default function WorkspaceSidebar({
             onClick={onOriginals}
           >
             <Icon name="inbox" />
-            <span>{t("nav.originals")}</span>
+            {t("nav.originals")}
             {pendingCount > 0 && (
               <span
                 className="sidebar-pending-badge"
@@ -83,7 +83,7 @@ export default function WorkspaceSidebar({
           onClick={onActivity}
         >
           <Icon name="activity" />
-          <span>{t("nav.activity")}</span>
+          {t("nav.activity")}
         </button>
       </nav>
       <div className="sidebar-sections">
@@ -99,7 +99,9 @@ export default function WorkspaceSidebar({
                   title={r.title}
                   onClick={() => onPin(r.key)}
                   className={
-                    selected && keyOf(selected) === keyOf(r.key) && page !== "topic"
+                    selected &&
+                    keyOf(selected) === keyOf(r.key) &&
+                    (page === "library" || page === "collection")
                       ? "selected"
                       : ""
                   }

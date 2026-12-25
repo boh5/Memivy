@@ -41,13 +41,25 @@ const LEGACY_MAX_SCHEMA: i64 = 3;
 
 /// Inspect `<app_dir>` to determine whether a legacy v0.1.2–v0.1.14 `memivy.db` exists.
 pub fn detect_legacy_db(app_dir: &Path, model_cache_dir: Option<&Path>) -> LegacyDbDetection {
-    let obsolete_embedding_cache_bytes = model_cache_dir
-        .map(model_cache::obsolete_embedding_cache_bytes)
-        .unwrap_or_else(|| {
-            model_cache::model_cache_root()
-                .map(|r| model_cache::obsolete_embedding_cache_bytes(&r))
-                .unwrap_or(0)
-        });
+    detect_legacy_db_with_cache(app_dir, model_cache_dir, true)
+}
+
+/// Inspect `<app_dir>` for legacy `memivy.db`, optionally skipping the shared global model cache
+/// scan (used by `Memivy Dev` / isolated QA so Dev never touches production model caches).
+pub fn detect_legacy_db_with_cache(
+    app_dir: &Path,
+    model_cache_dir: Option<&Path>,
+    check_shared_model_cache: bool,
+) -> LegacyDbDetection {
+    let obsolete_embedding_cache_bytes = if let Some(dir) = model_cache_dir {
+        model_cache::obsolete_embedding_cache_bytes(dir)
+    } else if check_shared_model_cache {
+        model_cache::model_cache_root()
+            .map(|r| model_cache::obsolete_embedding_cache_bytes(&r))
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     let db_path = app_dir.join("memivy.db");
     if db_path.is_file()
@@ -148,7 +160,6 @@ struct LegacyVersionRow {
     title: Option<String>,
     body: Option<String>,
     actor: String,
-    reason: String,
     created_at: i64,
 }
 
@@ -398,7 +409,7 @@ pub fn migrate_legacy_db(
         })?;
 
         let mut ver_stmt = src.prepare(
-            "SELECT id, title, body, actor, reason, created_at FROM memory_versions WHERE memory_id=?1 ORDER BY created_at ASC, id ASC",
+            "SELECT id, title, body, actor, created_at FROM memory_versions WHERE memory_id=?1 ORDER BY created_at ASC, id ASC",
         )?;
 
         for mem_row in mem_rows {
@@ -417,8 +428,7 @@ pub fn migrate_legacy_db(
                         title: r.get(1)?,
                         body: r.get(2)?,
                         actor: r.get(3)?,
-                        reason: r.get(4)?,
-                        created_at: r.get(5)?,
+                        created_at: r.get(4)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -583,7 +593,7 @@ pub fn migrate_legacy_db(
                         req_id,
                         fp,
                         actor,
-                        format!("Migrated legacy version ({})", ver.reason),
+                        "",
                         touched_json,
                         ver.created_at
                     ],

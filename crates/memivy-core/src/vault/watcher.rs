@@ -107,6 +107,10 @@ fn run_debouncer(
     let mut cache_dirty_first: Option<Instant> = None;
     let mut cache_dirty_last: Option<Instant> = None;
     let mut index_dirty_last: Option<Instant> = None;
+    let mut last_seen_ui = store
+        .cache_db()
+        .latest_ui_change_seq()
+        .unwrap_or_else(|_| (String::new(), 0));
 
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -159,10 +163,17 @@ fn run_debouncer(
                     if summary.wiki_metadata_changed {
                         index_dirty_last = Some(Instant::now());
                     }
+                    let current_ui = store
+                        .cache_db()
+                        .latest_ui_change_seq()
+                        .unwrap_or_else(|_| last_seen_ui.clone());
+                    let ui_advanced = current_ui != last_seen_ui;
+                    last_seen_ui = current_ui;
                     if summary.changed_wiki > 0
                         || summary.changed_raw > 0
                         || summary.removed > 0
                         || summary.changed_meta
+                        || ui_advanced
                     {
                         on_change();
                     }

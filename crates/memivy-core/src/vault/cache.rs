@@ -264,6 +264,21 @@ impl CacheDb {
         Ok(())
     }
 
+    /// Read the current `(epoch, max_seq)` of `ui_changes` so `VaultWatcher` can detect
+    /// cross-process writes (e.g. `memivy-mcp` capturing a raw note and indexing `cache.db`
+    /// before the FSEvent arrives in the desktop app).
+    pub fn latest_ui_change_seq(&self) -> Result<(String, i64)> {
+        let db = self.connect()?;
+        let epoch: String =
+            db.query_row("SELECT value FROM cache_meta WHERE key='epoch'", [], |r| {
+                r.get(0)
+            })?;
+        let last: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM ui_changes", [], |r| {
+            r.get(0)
+        })?;
+        Ok((epoch, last))
+    }
+
     /// Stat-first incremental reconciliation of `raw/`, `wiki/`, and `.memivy/raw-overrides.json`.
     /// Checks `SF_DATALESS` before every `fs::read()` and suppresses unchanged hashes so
     /// FSEvents never loops.

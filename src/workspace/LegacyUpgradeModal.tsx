@@ -15,7 +15,7 @@ export default function LegacyUpgradeModal({
   onSkip: () => void;
 }) {
   const { t } = useTranslation("workspace");
-  const [cleanCache, setCleanCache] = useState(info.obsolete_embedding_cache_bytes > 0);
+  const [cleanCache, setCleanCache] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<VaultMigrateResult | null>(null);
   const [error, setError] = useNotice();

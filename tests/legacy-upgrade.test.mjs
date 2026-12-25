@@ -40,7 +40,7 @@ test('App does not open LegacyUpgradeModal when legacy_db_status is none', async
   assert(!f.nodes(app.tree).some(n => n.type === LegacyUpgradeModal));
 });
 
-test('LegacyUpgradeModal runs migration with pre-checked cache cleanup toggle and reports summary', async t => {
+test('LegacyUpgradeModal defaults cache cleanup unchecked and passes opt-in toggle to migration', async t => {
   const f = workspaceFixture(t, { native: true });
   const LegacyUpgradeModal = f.load('src/workspace/LegacyUpgradeModal.tsx').default;
   f.overrides.vault_migrate_legacy = async args => ({
@@ -60,7 +60,10 @@ test('LegacyUpgradeModal runs migration with pre-checked cache cleanup toggle an
 
   assert(f.text(view.tree).includes('24 memories · 41 originals'));
   const checkbox = f.find(view, n => n.type === 'input' && n.props.type === 'checkbox');
-  assert.equal(checkbox.props.checked, true);
+  assert.equal(checkbox.props.checked, false);
+  checkbox.props.onChange({ target: { checked: true } });
+  await f.settle();
+  assert.equal(f.find(view, n => n.type === 'input' && n.props.type === 'checkbox').props.checked, true);
 
   f.find(view, n => n.type === 'button' && f.text(n) === 'Upgrade & import').props.onClick();
   await f.settle();
