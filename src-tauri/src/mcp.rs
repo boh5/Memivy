@@ -59,7 +59,7 @@ Persistent instructions:
 ```markdown
 ## Memivy
 
-Memivy is my external memory. When I share something that may be useful in future chats, look up `memory_capture` if needed and follow its current guidance to decide whether to save it proactively. Use `wiki_index`, `wiki_search`, and `wiki_read` when saved context would help and cite the sources you use. Respect my requests not to save. Only say a memory was saved when the tool confirms it, and tell me if an intended save could not be confirmed.
+Memivy is my external memory via the `memivy` MCP server. Look up its current server instructions and tool guidance when needed: proactively save useful information for future chats, and look up saved context and cite the sources you use when helpful. Respect my requests not to save. Only say a memory was saved when the tool confirms it, and tell me if an intended save could not be confirmed.
 ```
 
 Configuration:
@@ -280,7 +280,19 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once("\n```").map(|(section, _)| section))
             .expect("prompt includes a Memivy instructions block");
         assert!(instructions.starts_with("## Memivy\n\n"));
-        assert!(instructions.contains("follow its current guidance"));
+        assert!(instructions.contains("server instructions and tool guidance"));
+        for tool in [
+            "memory_capture",
+            "memory_search",
+            "wiki_index",
+            "wiki_read",
+            "wiki_search",
+        ] {
+            assert!(
+                !instructions.contains(tool),
+                "tool name {tool} belongs in MCP server instructions, not persistent client rules"
+            );
+        }
         for field in ["`title`", "`body`", "`text`", "`project`"] {
             assert!(
                 !instructions.contains(field),

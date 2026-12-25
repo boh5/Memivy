@@ -182,6 +182,10 @@ Ensure Cargo and CMake are on PATH.
   shared model caches and other threads' work. Retain only necessary failure
   evidence under ignored `research/`, with its purpose recorded. Do not clear
   shared build caches while another thread is building or testing.
+- After completing local builds, verification, or release handoff (and confirming
+  no other thread is building or testing), clean local build and temporary
+  artifacts (`target/`, `dist/`, `src-tauri/binaries/`, and disposable `research/`
+  outputs) to reclaim disk space. Never delete user data or shared model caches.
 - Installation, upgrade and uninstall acceptance tests use the release identity.
   Run them in a separate macOS test account or coordinate explicitly with the
   user before replacing or removing their installed app. Never silently use the

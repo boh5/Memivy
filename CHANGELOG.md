@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- **Tool-name-agnostic global MCP instructions**: The persistent `## Memivy` instruction block installed by the MCP setup prompt no longer hardcodes specific tool names, delegating live tool usage to the MCP server instructions that update automatically with Memivy.
+- **Seamless compatibility for existing MCP rules**: `memivy-mcp` server instructions now explicitly note that `wiki_index`, `wiki_search`, and `wiki_read` replace legacy `memory_search`, so assistants with older client instructions switch to the 4-tool interface without requiring immediate reconfiguration.
+
 ## 0.2.0
 
 - **Plain local Markdown folder (replaces vector RAG)**: Memories and original captures now live as portable Markdown files in a local folder (default `~/Memivy`), readable and editable anytime in Finder, Obsidian, or any editor, with disposable local full-text search and zero 640 MB local embedding model download.
