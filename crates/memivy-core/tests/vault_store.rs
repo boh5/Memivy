@@ -1057,9 +1057,11 @@ fn fsevents_watcher_syncs_external_file_and_stops_cleanly() {
     )
     .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
-        if store.read_wiki("wiki/external-watcher-test.md").is_ok() {
+        if hits.load(Ordering::SeqCst) >= 1
+            && store.read_wiki("wiki/external-watcher-test.md").is_ok()
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));

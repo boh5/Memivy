@@ -136,7 +136,8 @@ on `main`, passing the tag and its exact commit SHA. This keeps the build cache
 reusable across versions; both verification and packaging check out that SHA,
 and packaging checks that the tag matches and the commit belongs to `main`.
 The first run or a toolchain/dependency change can still require a cold build.
-Verification and packaging run in parallel;
+Verification and packaging run sequentially on a single macOS runner to avoid
+arm64 runner contention and share the build cache;
 only after both succeed does it publish the DMG, checksum, updater archive,
 signature and `latest.json` as a stable release marked **Latest**. No draft or
 manual publication step is used.

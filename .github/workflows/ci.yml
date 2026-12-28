@@ -15,8 +15,8 @@ permissions:
 jobs:
   verify:
     concurrency:
-      group: ci-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      group: ci-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
