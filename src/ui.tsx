@@ -36,6 +36,8 @@ const paths: Record<string, string> = {
   inbox: "M4 4h16v12l-3 4H7l-3-4V4zm0 10h5l2 2h2l2-2h5",
   checkup: "M9 11l2 2 4-4M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z",
   external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
+  terminal: "M4 17l6-6-6-6M12 19h8",
+  copy: "M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1",
 };
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   return (

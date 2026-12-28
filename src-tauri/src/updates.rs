@@ -600,6 +600,7 @@ pub(crate) fn finish_restart(app: &tauri::AppHandle) -> bool {
             app.state::<Workspace>()
                 .exiting
                 .store(true, Ordering::SeqCst);
+            memivy_core::model::cli::kill_all_active_cli_processes();
             app.request_restart();
             // Keep admission closed through replacement and until this process exits.
             std::mem::forget((guard, sessions));

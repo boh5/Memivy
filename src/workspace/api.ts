@@ -285,11 +285,15 @@ export const sourceName = (o: Origin | null) =>
           : o?.kind === "conversation"
             ? i18n.t("sourceConclusion")
             : o?.app || i18n.t("sourceCapture");
-export function errorText(error: unknown): UiMessage {
+export function errorCode(error: unknown): string | null {
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  return typeof code === "string" ? code : null;
+}
+export function errorText(error: unknown): UiMessage {
+  const code = errorCode(error);
   return message(
     "errors",
-    typeof code === "string" && Object.hasOwn(errors, code) ? (code as keyof typeof errors) : "operation_failed",
+    code && Object.hasOwn(errors, code) ? (code as keyof typeof errors) : "operation_failed",
   );
 }
 export const unavailable = (error: unknown) =>
@@ -385,6 +389,54 @@ export async function call<T>(name: string, args?: Record<string, unknown>): Pro
     const items = filter === "all" || filter === "compiled" ? [previewRawItem] : [];
     return { items, next_offset: null, pending_count: 0 } satisfies RawPage as T;
   }
+  if (name === "cli_detect") {
+    return [
+      {
+        agent: "codex",
+        name: "Codex CLI",
+        executable: "codex",
+        binary_path: "/Users/preview/.local/bin/codex",
+        version: "0.172.0",
+        login_command: "codex login",
+        auth_status: "authenticated",
+        models: [
+          { id: "gpt-6-luna", label: "GPT-6-Luna", detail: "gpt-6-luna" },
+          { id: "gpt-5.6-luna", label: "GPT-5.6-Luna", detail: "gpt-5.6-luna" },
+        ],
+      },
+      {
+        agent: "agy",
+        name: "Antigravity CLI (agy)",
+        executable: "agy",
+        binary_path: "/Users/preview/.local/bin/agy",
+        version: "1.6.4",
+        login_command: "agy login",
+        auth_status: "login_required",
+        models: [],
+      },
+      {
+        agent: "claude",
+        name: "Claude Code",
+        executable: "claude",
+        binary_path: "/Users/preview/.local/bin/claude",
+        version: "2.1.332",
+        login_command: "claude",
+        auth_status: "authenticated",
+        models: [],
+      },
+      {
+        agent: "gemini",
+        name: "Gemini CLI",
+        executable: "gemini",
+        binary_path: null,
+        version: null,
+        login_command: "gemini",
+        auth_status: "unknown",
+        models: [],
+      },
+    ] as T;
+  }
+  if (name === "raw_compile_cancel") return undefined as T;
   if (name === "models_load") {
     return {
       revision: "preview",

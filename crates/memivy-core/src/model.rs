@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod cli;
+pub(crate) mod mcp_bridge;
 mod stream;
 pub(crate) mod transport;
 pub use rig_core::{
@@ -16,6 +18,98 @@ pub use rig_core::{
     message::{AssistantContent, ToolCall, ToolResultContent, UserContent},
 };
 pub mod tools;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliAgent {
+    Codex,
+    Agy,
+    Claude,
+    Gemini,
+}
+
+impl CliAgent {
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Agy, Self::Claude, Self::Gemini];
+
+    pub const fn executable_name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex CLI",
+            Self::Agy => "Antigravity CLI (agy)",
+            Self::Claude => "Claude Code",
+            Self::Gemini => "Gemini CLI",
+        }
+    }
+
+    pub const fn login_command(self) -> &'static str {
+        match self {
+            Self::Codex => "codex login",
+            Self::Agy => "agy login",
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub const fn supports_reasoning_effort(self) -> bool {
+        matches!(self, Self::Codex | Self::Agy | Self::Claude)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl CliReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliConfig {
+    pub agent: CliAgent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<CliReasoningEffort>,
+}
+
+#[derive(Clone)]
+pub enum LlmBackend {
+    Api(ModelConfig),
+    Cli(CliConfig),
+}
+
+impl LlmBackend {
+    pub fn is_cli(&self) -> bool {
+        matches!(self, Self::Cli(_))
+    }
+
+    pub fn system_provider(&self) -> Provider {
+        match self {
+            Self::Api(cfg) => cfg.provider,
+            Self::Cli(_) => Provider::OpenaiCompatible,
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +188,14 @@ pub enum ProbeError {
         "The model does not support the required tools; test the connection or choose another model"
     )]
     ToolsUnsupported,
+    #[error("The configured local CLI tool could not be found or is not executable")]
+    CliNotFound,
+    #[error("The local CLI tool is not signed in")]
+    CliAuthRequired,
+    #[error("The local CLI tool attempted an unauthorized built-in tool call")]
+    CliSecurityViolation,
+    #[error("The request was cancelled")]
+    Cancelled,
 }
 
 #[derive(Serialize, Debug)]

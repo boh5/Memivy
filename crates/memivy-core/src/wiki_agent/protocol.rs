@@ -210,6 +210,209 @@ pub fn collect_read_proofs(messages: &[Message]) -> (Vec<PageReadProof>, Vec<Raw
     (pages, raws)
 }
 
+/// Shared per-turn evidence tracker used identically by both HTTP API tool loops
+/// and ephemeral local-CLI MCP turns. Tracks read proofs (full-body read spans &
+/// `raw_read` records) and citation catalogs (read + committed page/raw targets).
+#[derive(Clone, Debug, Default)]
+pub struct TurnEvidenceTracker {
+    page_reads: Vec<PageReadProof>,
+    raw_reads: Vec<RawReadProof>,
+    catalog_pages: std::collections::HashMap<String, (String, String)>,
+    catalog_raws: std::collections::HashMap<String, String>,
+}
+
+impl TurnEvidenceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_value(&mut self, value: &Value) {
+        let mut pages = Vec::new();
+        let mut raws = Vec::new();
+        walk_read_proofs(value, &mut pages, &mut raws);
+        for item in &pages {
+            self.catalog_pages.insert(
+                item.page_id.clone(),
+                (item.rel_path.clone(), item.content_sha256.clone()),
+            );
+        }
+        for item in &raws {
+            self.catalog_raws
+                .insert(item.raw_id.clone(), item.raw_path.clone());
+        }
+        self.page_reads.extend(pages);
+        self.raw_reads.extend(raws);
+        walk_commit_catalog(value, &mut self.catalog_pages, &mut self.catalog_raws);
+    }
+
+    pub fn from_protocol_for_call(protocol: &[Value], call_id: &str) -> Self {
+        let mut tracker = Self::new();
+        let Ok(checkpoints) = decode_checkpoints(protocol) else {
+            return tracker;
+        };
+        let mut owners = checkpoints
+            .iter()
+            .filter(|cp| message_calls(&cp.message).any(|c| c.id.as_str() == call_id));
+        let Some(owner) = owners.next() else {
+            return tracker;
+        };
+        if owners.next().is_some() {
+            return tracker;
+        }
+        if let Some(proofs) = owner.page_reads.as_ref() {
+            tracker.page_reads = proofs.clone();
+        }
+        for cp in &checkpoints {
+            if let Some(reads) = cp.raw_reads.as_ref() {
+                tracker.raw_reads.extend(reads.iter().cloned());
+            }
+        }
+        tracker
+    }
+
+    pub fn from_protocol_all(protocol: &[Value]) -> Self {
+        let mut tracker = Self::new();
+        let (pages, raws) = collect_turn_evidence_catalog(protocol);
+        tracker.catalog_pages = pages;
+        tracker.catalog_raws = raws;
+        if let Ok(checkpoints) = decode_checkpoints(protocol) {
+            for cp in checkpoints {
+                if let Some(reads) = cp.page_reads {
+                    tracker.page_reads.extend(reads);
+                }
+                if let Some(reads) = cp.raw_reads {
+                    tracker.raw_reads.extend(reads);
+                }
+            }
+        }
+        tracker
+    }
+
+    pub fn page_fully_read(&self, rel_path: &str, expected_sha256: &str) -> bool {
+        let matching: Vec<&PageReadProof> = self
+            .page_reads
+            .iter()
+            .filter(|p| p.rel_path == rel_path && p.content_sha256 == expected_sha256)
+            .collect();
+        let Some(first) = matching.first() else {
+            return false;
+        };
+        let total = first.total_chars;
+        if total == 0 {
+            return true;
+        }
+        let mut spans: Vec<(usize, usize)> = matching.iter().map(|p| (p.start, p.end)).collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in spans {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        merged == [(0, total)]
+    }
+
+    pub fn raw_was_read(&self, raw_ref: &str) -> bool {
+        self.raw_reads
+            .iter()
+            .any(|r| r.raw_path == raw_ref || r.raw_id == raw_ref)
+    }
+
+    pub fn evidence_catalog(
+        &self,
+    ) -> (
+        std::collections::HashMap<String, (String, String)>,
+        std::collections::HashMap<String, String>,
+    ) {
+        (self.catalog_pages.clone(), self.catalog_raws.clone())
+    }
+}
+
+fn walk_read_proofs(v: &Value, pages: &mut Vec<PageReadProof>, raws: &mut Vec<RawReadProof>) {
+    match v {
+        Value::Object(map) => {
+            if let (Some(rp), Some(pid), Some(sha), Some(start), Some(end), Some(total)) = (
+                map.get("rel_path").and_then(Value::as_str),
+                map.get("page_id").and_then(Value::as_str),
+                map.get("content_sha256").and_then(Value::as_str),
+                map.get("read_start").and_then(Value::as_u64),
+                map.get("read_end").and_then(Value::as_u64),
+                map.get("total_chars").and_then(Value::as_u64),
+            ) {
+                pages.push(PageReadProof {
+                    rel_path: rp.to_owned(),
+                    page_id: pid.to_owned(),
+                    content_sha256: sha.to_owned(),
+                    start: start as usize,
+                    end: end as usize,
+                    total_chars: total as usize,
+                });
+            }
+            if let (Some(rid), Some(rpath)) = (
+                map.get("raw_id").and_then(Value::as_str),
+                map.get("raw_path")
+                    .or_else(|| map.get("rel_path"))
+                    .and_then(Value::as_str),
+            ) && map.get("raw_read_ok").and_then(Value::as_bool) == Some(true)
+            {
+                raws.push(RawReadProof {
+                    raw_id: rid.to_owned(),
+                    raw_path: rpath.to_owned(),
+                });
+            }
+            for child in map.values() {
+                walk_read_proofs(child, pages, raws);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_read_proofs(item, pages, raws);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_commit_catalog(
+    v: &Value,
+    pages: &mut std::collections::HashMap<String, (String, String)>,
+    raws: &mut std::collections::HashMap<String, String>,
+) {
+    match v {
+        Value::Object(map) => {
+            if let (Some(pid), Some(rp), Some(sha)) = (
+                map.get("page_id").and_then(Value::as_str),
+                map.get("rel_path").and_then(Value::as_str),
+                map.get("content_sha256").and_then(Value::as_str),
+            ) {
+                pages.insert(pid.to_owned(), (rp.to_owned(), sha.to_owned()));
+            }
+            if let (Some(rid), Some(rp)) = (
+                map.get("raw_id").and_then(Value::as_str),
+                map.get("raw_path")
+                    .or_else(|| map.get("rel_path"))
+                    .and_then(Value::as_str),
+            ) && rp.starts_with("raw/")
+            {
+                raws.insert(rid.to_owned(), rp.to_owned());
+            }
+            for child in map.values() {
+                walk_commit_catalog(child, pages, raws);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_commit_catalog(item, pages, raws);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Verify that the producing request for `call_id` saw the COMPLETE current body `[0..total_chars]`
 /// of `rel_path` at `expected_sha256`.
 pub fn page_fully_read_for_call(
@@ -218,45 +421,8 @@ pub fn page_fully_read_for_call(
     rel_path: &str,
     expected_sha256: &str,
 ) -> bool {
-    let Ok(checkpoints) = decode_checkpoints(protocol) else {
-        return false;
-    };
-    let mut owners = checkpoints
-        .iter()
-        .filter(|cp| message_calls(&cp.message).any(|c| c.id.as_str() == call_id));
-    let Some(owner) = owners.next() else {
-        return false;
-    };
-    if owners.next().is_some() {
-        return false;
-    }
-    let Some(proofs) = owner.page_reads.as_ref() else {
-        return false;
-    };
-    let matching: Vec<&PageReadProof> = proofs
-        .iter()
-        .filter(|p| p.rel_path == rel_path && p.content_sha256 == expected_sha256)
-        .collect();
-    let Some(first) = matching.first() else {
-        return false;
-    };
-    let total = first.total_chars;
-    if total == 0 {
-        return true;
-    }
-    let mut spans: Vec<(usize, usize)> = matching.iter().map(|p| (p.start, p.end)).collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (s, e) in spans {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-    merged == [(0, total)]
+    TurnEvidenceTracker::from_protocol_for_call(protocol, call_id)
+        .page_fully_read(rel_path, expected_sha256)
 }
 
 /// Verify that `raw_ref` (either `raw_path` or `raw_id`) was read in the producing request
@@ -293,46 +459,10 @@ pub fn collect_turn_evidence_catalog(
         for item in r {
             raws.insert(item.raw_id, item.raw_path);
         }
-        // Also scan committed write results `{ "pages": [{ "page_id", "rel_path", "content_sha256" }] }`.
-        fn walk_commits(
-            v: &Value,
-            pages: &mut std::collections::HashMap<String, (String, String)>,
-            raws: &mut std::collections::HashMap<String, String>,
-        ) {
-            match v {
-                Value::Object(map) => {
-                    if let (Some(pid), Some(rp), Some(sha)) = (
-                        map.get("page_id").and_then(Value::as_str),
-                        map.get("rel_path").and_then(Value::as_str),
-                        map.get("content_sha256").and_then(Value::as_str),
-                    ) {
-                        pages.insert(pid.to_owned(), (rp.to_owned(), sha.to_owned()));
-                    }
-                    if let (Some(rid), Some(rp)) = (
-                        map.get("raw_id").and_then(Value::as_str),
-                        map.get("raw_path")
-                            .or_else(|| map.get("rel_path"))
-                            .and_then(Value::as_str),
-                    ) && rp.starts_with("raw/")
-                    {
-                        raws.insert(rid.to_owned(), rp.to_owned());
-                    }
-                    for child in map.values() {
-                        walk_commits(child, pages, raws);
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        walk_commits(item, pages, raws);
-                    }
-                }
-                _ => {}
-            }
-        }
         for msg in &msgs {
             for txt in context_texts(msg) {
                 if let Ok(val) = serde_json::from_str::<Value>(txt) {
-                    walk_commits(&val, &mut pages, &mut raws);
+                    walk_commit_catalog(&val, &mut pages, &mut raws);
                 }
             }
         }

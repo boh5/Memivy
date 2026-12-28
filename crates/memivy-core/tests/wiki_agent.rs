@@ -1,5 +1,5 @@
 use memivy_core::{
-    model::{ModelConfig, Provider},
+    model::{LlmBackend, ModelConfig, Provider},
     vault::*,
     wiki_agent::*,
 };
@@ -77,7 +77,7 @@ fn spawn_mock(
     provider: Provider,
     expected_requests: usize,
     mut handler: impl FnMut(usize, &Value) -> MockReply + Send + 'static,
-) -> (ModelConfig, CapturedRequests, MockServer) {
+) -> (LlmBackend, CapturedRequests, MockServer) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -158,7 +158,7 @@ fn spawn_mock(
     });
 
     (
-        config,
+        LlmBackend::Api(config),
         requests,
         MockServer {
             thread: Some(thread),

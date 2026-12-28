@@ -713,8 +713,7 @@ pub fn parse_optional_time_ms(value: Option<&str>) -> Result<Option<i64>, String
 // =============================================================================
 
 pub struct TranslationPolicy<'a> {
-    pub protocol: &'a [Value],
-    pub call_id: &'a str,
+    pub evidence: &'a protocol::TurnEvidenceTracker,
     pub max_ops: usize,
     pub restrict_existing_collections: bool,
     pub enforce_anti_shrinkage: bool,
@@ -830,12 +829,7 @@ pub fn translate_flat_write_ops(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or("append op requires expected_sha256 from wiki_read_pages")?;
-                if !protocol::page_fully_read_for_call(
-                    policy.protocol,
-                    policy.call_id,
-                    &rel_path,
-                    expected_sha,
-                ) {
+                if !policy.evidence.page_fully_read(&rel_path, expected_sha) {
                     return Err(format!(
                         "Full current body of '{rel_path}' was not read before append. Call wiki_read_pages first."
                     ));
@@ -882,12 +876,7 @@ pub fn translate_flat_write_ops(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or("update op requires expected_sha256 from wiki_read_pages")?;
-                if !protocol::page_fully_read_for_call(
-                    policy.protocol,
-                    policy.call_id,
-                    &rel_path,
-                    expected_sha,
-                ) {
+                if !policy.evidence.page_fully_read(&rel_path, expected_sha) {
                     return Err(format!(
                         "Full current body of '{rel_path}' was not read before update. Call wiki_read_pages first."
                     ));
@@ -966,8 +955,7 @@ pub fn translate_flat_write_ops(
                     .ok_or("paired update op for merge_archive requires expected_sha256")?;
 
                 for (rp, sha) in [(&source_rel, source_sha), (&target_rel, target_sha)] {
-                    if !protocol::page_fully_read_for_call(policy.protocol, policy.call_id, rp, sha)
-                    {
+                    if !policy.evidence.page_fully_read(rp, sha) {
                         return Err(format!(
                             "Full current body of '{rp}' was not read before merge_archive. Call wiki_read_pages on both pages first."
                         ));

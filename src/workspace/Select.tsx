@@ -16,8 +16,12 @@ export default function Select({value, onChange, children, disabled=false, 'aria
     return()=>{window.removeEventListener('resize',dismiss);window.removeEventListener('scroll',dismiss,true);};
   },[open]);
   const options=Children.toArray(children).filter(isValidElement).map(child=>{
-    const props=child.props as {value?:string;children:ReactNode};
-    return {value:props.value??String(props.children),label:String(props.children)};
+    const props=child.props as {value?:string;children:ReactNode;'data-meta'?:string};
+    return {
+      value:props.value??String(props.children),
+      label:String(props.children),
+      meta:props['data-meta']||'',
+    };
   });
   function close(){menu.current?.hidePopover();setOpen(false);}
   function reveal(index:number){
@@ -64,7 +68,11 @@ export default function Select({value, onChange, children, disabled=false, 'aria
     <div id={id} ref={menu} popover="auto" className="workspace-select-menu" role="listbox" aria-label={label} onToggle={event=>setOpen(event.newState==='open')}>
       {options.map((option,index)=><div id={`${id}-${index}`} key={option.value} role="option" aria-selected={option.value===value} className={active===index?'highlighted':''}
         onPointerDown={event=>event.preventDefault()} onPointerMove={()=>setActive(index)} onClick={event=>{event.preventDefault();event.stopPropagation();choose(index);}}>
-        <span>{option.label}</span>{option.value===value&&<span aria-hidden="true">✓</span>}
+        <span className="workspace-select-option-main">
+          <span>{option.label}</span>
+          {option.meta && <small className="workspace-select-option-meta">{option.meta}</small>}
+        </span>
+        {option.value===value&&<span aria-hidden="true">✓</span>}
       </div>)}
     </div>
   </span>;

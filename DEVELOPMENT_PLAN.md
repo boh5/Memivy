@@ -1641,3 +1641,9 @@ No UI QA, native build or app launch was performed for this review. Verification
 - 独立代码审查确认并修复了集合名称按 trim 校验、`offset`/`manual_saves_offset` 上界、`read_memory` 非 `version` 视图不报矛盾 UUID 错误、旧纯读交换优先于近期正文裁剪以及检查点上限与分类；依用户要求跳过二次复审直接推进发布。
 - 发布元数据（`v0.1.14`）、国际化、完整核心回归（`test:core-assets`，含 369 项 Rust 测试通过、3 项既有忽略、354 项 UI 测试、7 项启动器测试、格式、Clippy、前端构建、存储并发、故障恢复与真实 stdio MCP）及备份恢复（`verify_restore.py`）全部通过。
 - 本地正式 DMG（`Memivy_0.1.14_aarch64.dmg`）校验和、代码签名（ad-hoc）、更新归档 Minisign 公钥验签通过。未在本机替换日常安装，正式版交互式安装、权限连续性、真实远程模型多轮实测及用户验收未在本机执行。
+
+## 0.3.0 本机官方 CLI 后端与设置优化（2026-12-28）
+
+- 在保留原有「在线 API」（OpenAI 兼容 / OpenAI Responses / Anthropic / Gemini，含中转站与自部署地址）不变的基础上，新增「本机 CLI」后端（`Source::Cli`），支持 **Codex CLI**、**Antigravity CLI (`agy`)**、**Claude Code** 与 **Gemini CLI**。每次调用在 `0700` 空临时目录内启动官方原版二进制并禁用自带终端/文件工具，通过每轮临时回环 Streamable-HTTP MCP 桥（`127.0.0.1:0` + 256 位随机 Bearer + Host 校验）复用全部 `VaultStore::apply_ops` 规则、先读后写校验、防正文缩水、草稿冲突保护与一键撤销；内置进程组退出清理、交互优先单并发锁与抢占/取消保护。
+- 重构本机 CLI 设置界面为 2×2 卡片网格，支持并行检测安装/登录状态、自动同步本机模型列表（Codex `~/.codex/models_cache.json` 与 `agy models` 15 秒超时双列解析，外加自定义模型 ID），并新增按能力显示的「思考强度（默认 / 低 / 中 / 高）」分段控件（Codex / AGY / Claude 生效，Gemini 自动隐藏）；首次切到本机 CLI 默认关闭后台自动整理，原话流新增「停止整理」按钮与致命错误熔断，支持关闭 AI 助手。
+- 完成 2 轮独立代码审查（首轮 2 P0 / 7 P1 / 5 P2 全部修复，二轮 10/10 复核通过）、桌面与窄屏真实浏览器视觉验收、本机真实 Codex 端到端测试（probe / ingest / discussion）及用户于 `Memivy Dev` 中实测 `agy`（`gemini-helium`）两轮对话与引用绑定核验。发布前执行 `release:check`、`i18n:check`、`test:core-assets`、`verify_restore.py`、`build:release` 与 Minisign 公钥验签。未在本机替换日常安装，正式版交互式安装与权限连续性未在本机执行。

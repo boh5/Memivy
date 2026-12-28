@@ -75,6 +75,7 @@ export default function RawInbox({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<"" | "compile" | "skip" | "trash" | "reveal">("");
+  const [stopping, setStopping] = useState(false);
   const [trashConfirm, setTrashConfirm] = useState<RawItem | null>(null);
   const [error, setError] = useNotice();
   const [reload, setReload] = useState(0);
@@ -166,17 +167,30 @@ export default function RawInbox({
       onSettings();
       return;
     }
+    setStopping(false);
     await runAction("compile", async () => {
-      const result = await call<RawCompileResult>("raw_compile", { rawIds: rawIds ?? null });
-      await expireQueries(["raw_list", "library_query"]);
-      setReload((v) => v + 1);
-      onChanged();
-      if (result.topic) {
-        onOpenTopic(result.topic);
-      } else if (result.compiled_count > 0) {
-        notify(message("workspace", "originals.compiledNotice", { count: result.compiled_count }));
+      try {
+        const result = await call<RawCompileResult>("raw_compile", { rawIds: rawIds ?? null });
+        await expireQueries(["raw_list", "library_query"]);
+        setReload((v) => v + 1);
+        onChanged();
+        if (result.topic) {
+          onOpenTopic(result.topic);
+        } else if (result.compiled_count > 0) {
+          notify(message("workspace", "originals.compiledNotice", { count: result.compiled_count }));
+        }
+      } finally {
+        setStopping(false);
       }
     });
+  }
+
+  async function stopCompile() {
+    if (busy !== "compile" || stopping) return;
+    setStopping(true);
+    try {
+      await call("raw_compile_cancel");
+    } catch {}
   }
 
   async function skip(rawId: string, skipValue: boolean) {
@@ -235,17 +249,29 @@ export default function RawInbox({
       <section className="library-list-pane" aria-label={t("originals.aria")}>
         <div className="library-list-heading">
           <h1>{t("originals.title")}</h1>
-          {page.pending_count > 0 && (
-            <button
-              className="toolbar-button raw-compile-all"
-              disabled={!!busy}
-              onClick={() => void compile()}
-            >
-              <Icon name="spark" size={13} />
-              {busy === "compile"
-                ? t("originals.compiling")
-                : t("originals.compileAll", { count: page.pending_count })}
-            </button>
+          {(page.pending_count > 0 || busy === "compile") && (
+            <div className="raw-compile-actions">
+              {busy === "compile" ? (
+                <button
+                  type="button"
+                  className="toolbar-button"
+                  disabled={stopping}
+                  onClick={() => void stopCompile()}
+                >
+                  <Icon name="stop" size={12} />
+                  {stopping ? t("originals.stopping") : t("originals.stopOrganize")}
+                </button>
+              ) : (
+                <button
+                  className="toolbar-button raw-compile-all"
+                  disabled={!!busy}
+                  onClick={() => void compile()}
+                >
+                  <Icon name="spark" size={13} />
+                  {t("originals.compileAll", { count: page.pending_count })}
+                </button>
+              )}
+            </div>
           )}
         </div>
         <div className="library-search">
@@ -360,24 +386,34 @@ export default function RawInbox({
             </span>
             <div className="toolbar-actions">
               {(selected.status === "pending" ||
+                selected.status === "compiling" ||
                 selected.status === "compile_failed" ||
                 selected.status === "raw_only" ||
-                selected.status === "undone") && (
-                <button
-                  className="detail-discuss-action"
-                  disabled={!!busy}
-                  onClick={() => void compile([selected.id])}
-                >
-                  <Icon name="spark" size={14} />
-                  {busy === "compile"
-                    ? t("originals.compiling")
-                    : selected.status === "compile_failed"
+                selected.status === "undone") &&
+                (busy === "compile" ? (
+                  <button
+                    type="button"
+                    className="detail-discuss-action"
+                    disabled={stopping}
+                    onClick={() => void stopCompile()}
+                  >
+                    <Icon name="stop" size={13} />
+                    {stopping ? t("originals.stopping") : t("originals.stopOrganize")}
+                  </button>
+                ) : selected.status !== "compiling" ? (
+                  <button
+                    className="detail-discuss-action"
+                    disabled={!!busy}
+                    onClick={() => void compile([selected.id])}
+                  >
+                    <Icon name="spark" size={14} />
+                    {selected.status === "compile_failed"
                       ? t("originals.retryOrganize")
                       : selected.status === "raw_only" || selected.status === "undone"
                         ? t("originals.reorganize")
                         : t("originals.organizeOne")}
-                </button>
-              )}
+                  </button>
+                ) : null)}
               {(selected.status === "pending" || selected.status === "compile_failed") && (
                 <button disabled={!!busy} onClick={() => void skip(selected.id, true)}>
                   {t("originals.skip")}

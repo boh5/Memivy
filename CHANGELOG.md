@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- **Local official CLI backend (no API key required)**: Connect Memivy directly to already-installed official CLIs on your Mac — **Codex CLI**, **Antigravity CLI (`agy`)**, **Claude Code**, and **Gemini CLI** — alongside the existing **Online API** option for official, relay, and self-hosted endpoints.
+- **Sandboxed per-turn MCP bridge**: Each CLI turn runs in an empty private temporary folder with built-in shell and file tools disabled, communicating exclusively with Memivy's ephemeral loopback MCP bridge to preserve atomic saves, read-before-write checks, draft conflict protection, rename-safe citations, and 1-click Undo.
+- **Redesigned Local CLI settings UI**: Compact 2×2 CLI picker with live install and login status badges, copyable sign-in commands, primary model dropdown (auto-syncing available models from Codex's local cache and `agy models`, plus custom model ID input), and per-CLI **Reasoning effort** (`Default / Low / Medium / High`) for Codex, AGY, and Claude Code.
+- **Quota & control safeguards**: Switching to a local CLI turns off background auto-organization by default (organize batches anytime with a live **Stop** button and fatal-error circuit breaker), skips non-essential title/follow-up calls, shows real CLI startup and wiki tool progress in discussions, supports turning off the AI assistant cleanly, and terminates active CLI process groups on app exit.
+
 ## 0.2.1
 
 - **Tool-name-agnostic global MCP instructions**: The persistent `## Memivy` instruction block installed by the MCP setup prompt no longer hardcodes specific tool names, delegating live tool usage to the MCP server instructions that update automatically with Memivy.

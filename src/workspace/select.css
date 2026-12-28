@@ -8,10 +8,13 @@
 .workspace-select .workspace-select-trigger:disabled{opacity:.5;cursor:default}
 .workspace-select-menu{position:fixed;inset:auto;margin:0;padding:5px;border:1px solid #e5e2d9;border-radius:11px;background:#fff;color:#44443e;box-shadow:0 8px 28px #24201020;overflow-y:auto;overscroll-behavior:contain;font:13px/1.5 system-ui,sans-serif}
 .workspace-select-menu::backdrop{background:transparent}
-.workspace-select-menu [role=option]{display:flex;justify-content:space-between;gap:12px;padding:9px 10px;border-radius:7px;cursor:pointer;overflow-wrap:anywhere}
+.workspace-select-menu [role=option]{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 10px;border-radius:7px;cursor:pointer;overflow-wrap:anywhere}
 .workspace-select-menu [role=option].highlighted{background:#f5f3ec}
 .workspace-select-menu [role=option][aria-selected=true]{background:#fff4c4;color:#4e421f}
-.workspace-select-menu [role=option]>span:first-child{min-width:0}
+.workspace-select-option-main{min-width:0;flex:1;display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.workspace-select-option-main>span{min-width:0}
+.workspace-select-option-meta{flex-shrink:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#8c8a80}
+.workspace-select-menu [role=option][aria-selected=true] .workspace-select-option-meta{color:#8a7733}
 .library-filters .workspace-select-trigger{min-height:34px;padding:6px 8px;font-size:11px}
 .library-filters input{height:34px;padding:5px 8px;border-radius:9px;font:inherit}
 .memory-app button:focus-visible,.workspace-dialog button:focus-visible{outline:2px solid #a58a29;outline-offset:2px}

@@ -508,6 +508,54 @@ pub(crate) fn checkpoint_turn_protocol(
     Ok(())
 }
 
+/// Clear incompatible API checkpoints and partial text before a fresh CLI retry attempt.
+/// Existing committed `ops` / receipts remain intact and are summarized into the prompt.
+pub(crate) fn reset_turn_for_cli_retry(
+    store: &VaultStore,
+    turn_id: &str,
+    attempt_id: &str,
+    clear_lint_findings: bool,
+) -> Result<()> {
+    let mut db = store.state_db().connect()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    turn_fence(&tx, turn_id, attempt_id)?;
+    if clear_lint_findings {
+        tx.execute(
+            "UPDATE turns SET protocol_messages='[]', lint_findings_json=NULL WHERE id=?1",
+            [turn_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE turns SET protocol_messages='[]' WHERE id=?1",
+            [turn_id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE messages SET text='' WHERE turn_id=?1 AND role='assistant'",
+        [turn_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Summarize already-committed receipts for `turn_id` so a CLI retry never double-writes.
+pub(crate) fn turn_committed_receipts_summary(store: &VaultStore, turn_id: &str) -> Vec<Value> {
+    let Ok(ops) = store.state_db().ops_for_turn(turn_id) else {
+        return Vec::new();
+    };
+    ops.into_iter()
+        .filter(|op| op.status == crate::vault::OpStatus::Applied)
+        .map(|op| {
+            serde_json::json!({
+                "op_id": op.op_id,
+                "action": op.action,
+                "summary": op.summary,
+                "touched_paths": op.touched_paths,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn stage_turn_operation(
     store: &VaultStore,
     turn_id: &str,

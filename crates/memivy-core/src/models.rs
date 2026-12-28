@@ -1,7 +1,9 @@
 //! Per-capability model settings (LLM and Voice). Secrets never enter the vault or database.
 use crate::{
     fs_util::{lock, write_json},
-    model::{ModelConfig, OutputTokenParameter},
+    model::{
+        CliAgent, CliConfig, CliReasoningEffort, LlmBackend, ModelConfig, OutputTokenParameter,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::Path, time::Duration};
@@ -25,6 +27,10 @@ pub enum Error {
     InvalidResponse,
     InputInvalid,
     AudioInvalid,
+    CliNotFound,
+    CliAuthRequired,
+    CliSecurityViolation,
+    CliPathInvalid,
 }
 
 impl Error {
@@ -47,6 +53,10 @@ impl Error {
             Self::InvalidResponse => "model_invalid_response",
             Self::InputInvalid => "model_input_invalid",
             Self::AudioInvalid => "voice_audio_invalid",
+            Self::CliNotFound => "cli_not_found",
+            Self::CliAuthRequired => "cli_auth_required",
+            Self::CliSecurityViolation => "cli_security_violation",
+            Self::CliPathInvalid => "cli_path_invalid",
         }
     }
 }
@@ -79,6 +89,10 @@ impl From<crate::model::ProbeError> for Error {
             ProbeError::InvalidResponse | ProbeError::Truncated | ProbeError::ToolsUnsupported => {
                 Self::InvalidResponse
             }
+            ProbeError::CliNotFound => Self::CliNotFound,
+            ProbeError::CliAuthRequired => Self::CliAuthRequired,
+            ProbeError::CliSecurityViolation => Self::CliSecurityViolation,
+            ProbeError::Cancelled => Self::Network,
         }
     }
 }
@@ -92,6 +106,7 @@ pub enum Source {
     #[default]
     Local,
     Service,
+    Cli,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -106,6 +121,14 @@ pub struct Binding {
     pub disable_reasoning: bool,
     pub max_output_tokens: Option<u32>,
     pub output_token_parameter: OutputTokenParameter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_agent: Option<CliAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_reasoning_effort: Option<CliReasoningEffort>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -152,6 +175,60 @@ impl Binding {
         };
         model.endpoint().map_err(Error::from)?;
         Ok(model)
+    }
+
+    pub fn cli_config(&self) -> Result<CliConfig> {
+        if self.source != Source::Cli {
+            return Err(Error::ConfigurationInvalid);
+        }
+        let agent = self.cli_agent.ok_or(Error::ConfigurationInvalid)?;
+        let model = self
+            .cli_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(m) = &model
+            && !crate::model::cli::is_valid_cli_model_name(m)
+        {
+            return Err(Error::InputInvalid);
+        }
+        let binary_path = self
+            .cli_binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        // Syntactic validation only so moving/upgrading a saved binary never locks out Settings.
+        // Live filesystem checks run in models_test, models_apply (new candidate), and cli::resolve_binary.
+        if let Some(p) = &binary_path {
+            let path = Path::new(p);
+            if !path.is_absolute()
+                || p.len() > 4096
+                || p.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+            {
+                return Err(Error::CliPathInvalid);
+            }
+        }
+        let reasoning_effort = if agent.supports_reasoning_effort() {
+            self.cli_reasoning_effort
+        } else {
+            None
+        };
+        Ok(CliConfig {
+            agent,
+            binary_path,
+            model,
+            reasoning_effort,
+        })
+    }
+
+    pub fn llm_backend(&self) -> Result<LlmBackend> {
+        match self.source {
+            Source::Service => Ok(LlmBackend::Api(self.model_config()?)),
+            Source::Cli => Ok(LlmBackend::Cli(self.cli_config()?)),
+            Source::Local => Err(Error::LocalBinding),
+        }
     }
 }
 
@@ -212,6 +289,10 @@ impl ModelSettings {
                 disable_reasoning: m.disable_reasoning,
                 max_output_tokens: m.max_output_tokens,
                 output_token_parameter: m.output_token_parameter,
+                cli_agent: None,
+                cli_model: None,
+                cli_binary_path: None,
+                cli_reasoning_effort: None,
             });
         }
         Ok(r)
@@ -247,11 +328,33 @@ impl ModelSettings {
             .model_config()
     }
 
+    pub fn llm_backend(&self) -> Result<LlmBackend> {
+        self.llm.as_ref().ok_or(Error::ModelRequired)?.llm_backend()
+    }
+
     fn validate(&self) -> Result<()> {
-        for b in [self.llm.as_ref(), Some(&self.voice)].into_iter().flatten() {
-            if b.source == Source::Service {
-                b.model_config()?;
+        if let Some(llm) = &self.llm {
+            match llm.source {
+                Source::Service => {
+                    llm.model_config()?;
+                }
+                Source::Cli => {
+                    if llm.api_key.as_ref().is_some_and(|k| !k.is_empty())
+                        || !llm.base_url.trim().is_empty()
+                    {
+                        return Err(Error::ConfigurationInvalid);
+                    }
+                    llm.cli_config()?;
+                }
+                Source::Local => return Err(Error::LocalBinding),
             }
+        }
+        match self.voice.source {
+            Source::Local => {}
+            Source::Service => {
+                self.voice.model_config()?;
+            }
+            Source::Cli => return Err(Error::ConfigurationInvalid),
         }
         if let Some(retained) = &self.retained_voice {
             retained.config.endpoint().map_err(Error::from)?;

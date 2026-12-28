@@ -1975,6 +1975,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hyper"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1988,6 +1994,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -2618,7 +2625,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memivy"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "dispatch2",
@@ -2643,7 +2650,7 @@ dependencies = [
 
 [[package]]
 name = "memivy-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -2652,6 +2659,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "pulldown-cmark",
  "reqwest 0.12.28",
@@ -2670,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "memivy-mcp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "memivy-core",
  "rmcp",
@@ -2683,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "memivy-speech"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "llama-cpp-2",

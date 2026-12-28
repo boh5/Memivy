@@ -1,7 +1,7 @@
 use crate::errors::HostError;
 use memivy_core::{
     fs_util::normalize_rel_path,
-    model::ModelConfig,
+    model::LlmBackend,
     vault::{
         Authorship, CaptureRawRequest, ChangeCursor, ChangeEntry, ChangeOpKind, CommitOpsRequest,
         FtsSearchRequest, OpAction, OpActor, OpReceipt, OpStatus, PageMetaSnapshot,
@@ -37,6 +37,7 @@ pub(crate) struct Workspace {
     pub(crate) ingest_coalescer: IngestCoalescer,
     compiling_raws: Arc<Mutex<HashSet<String>>>,
     queued_raws: Arc<Mutex<HashSet<String>>>,
+    raw_compile_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub(crate) config: PathBuf,
     pub(crate) restore_request: Mutex<Option<crate::backup::RestartRequest>>,
     pub(crate) prepared_backups: Mutex<HashMap<String, crate::backup::StagedBackup>>,
@@ -572,7 +573,7 @@ pub(crate) fn model_available(state: &Workspace) -> bool {
     validate_config(&state.config).is_ok() && crate::models::read_llm(state).is_ok()
 }
 
-pub(crate) fn read_model(state: &Workspace) -> HostResult<ModelConfig> {
+pub(crate) fn read_model(state: &Workspace) -> HostResult<LlmBackend> {
     validate_config(&state.config)?;
     crate::models::read_llm(state).map_err(|_| HostError::new("model_required"))
 }
@@ -1477,7 +1478,10 @@ async fn raw_list(
                 ),
                 created_at: summary.created_at,
                 status: status_str,
-                error_code: summary.error_code,
+                error_code: summary
+                    .error_code
+                    .as_deref()
+                    .map(|code| map_agent_code_to_host_error(code).code.to_owned()),
                 compiled_pages,
             });
         }
@@ -1541,6 +1545,8 @@ async fn raw_compile(
     struct CompilingGuard {
         set: Arc<Mutex<HashSet<String>>>,
         ids: Vec<String>,
+        cancel_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        cancel_flag: Arc<AtomicBool>,
     }
     impl Drop for CompilingGuard {
         fn drop(&mut self) {
@@ -1549,20 +1555,42 @@ async fn raw_compile(
                     guard.remove(id);
                 }
             }
+            if let Ok(mut slot) = self.cancel_slot.lock()
+                && slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.cancel_flag))
+            {
+                *slot = None;
+            }
         }
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = state.raw_compile_cancel.lock() {
+        if let Some(prev) = slot.as_ref() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        *slot = Some(Arc::clone(&cancel_flag));
     }
     let _guard = CompilingGuard {
         set: state.compiling_raws.clone(),
         ids: targets.clone(),
+        cancel_slot: state.raw_compile_cancel.clone(),
+        cancel_flag: Arc::clone(&cancel_flag),
     };
 
     let language = crate::i18n::language(&app);
     let progress_app = app.clone();
-    let outcome =
-        wiki_agent::run_batch_ingest(&store, &config, &targets, &language, None, move |_| {
+    let outcome = wiki_agent::run_batch_ingest(
+        &store,
+        &config,
+        &targets,
+        &language,
+        Some(Arc::clone(&cancel_flag)),
+        move |_| {
             let _ = progress_app.emit("resources-changed", ());
-        })
-        .await;
+        },
+    )
+    .await;
 
     drop(_guard);
     let _ = store.cache_db().emit_ui_change("inbox", "*", false);
@@ -1587,9 +1615,24 @@ async fn raw_compile(
     })
 }
 
+#[tauri::command]
+fn raw_compile_cancel(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Workspace>,
+) -> HostResult<()> {
+    require_main(&window)?;
+    if let Ok(slot) = state.raw_compile_cancel.lock()
+        && let Some(flag) = slot.as_ref()
+    {
+        flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 fn map_agent_code_to_host_error(code: &str) -> HostError {
     match code {
         "network" => HostError::new("model_network"),
+        "authentication" => HostError::new("model_authentication"),
         "rate_limit" => HostError::new("model_rate_limit"),
         "tools_unsupported" => HostError::new("model_tools_unsupported"),
         "agent_budget" => HostError::new("agent_budget"),
@@ -1597,6 +1640,10 @@ fn map_agent_code_to_host_error(code: &str) -> HostError {
         "cloud_file_unavailable" => HostError::new("cloud_file_unavailable"),
         "source_unavailable" => HostError::new("discussion_source_unavailable"),
         "invalid_answer" => HostError::new("discussion_invalid_answer"),
+        "cli_not_found" => HostError::new("cli_not_found"),
+        "cli_auth_required" => HostError::new("cli_auth_required"),
+        "cli_security_violation" => HostError::new("cli_security_violation"),
+        "cancelled" => HostError::new("cancelled"),
         other => HostError::from(other),
     }
 }
@@ -4044,7 +4091,7 @@ fn workspace_settings(
     require_main(&window)?;
     let settings = crate::models::load(&state)?;
     if settings.llm.is_some() {
-        settings.llm_config()?;
+        settings.llm_backend()?;
     }
     Ok(Settings {
         configured: settings.llm.is_some(),
@@ -4148,6 +4195,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
                 ingest_coalescer: IngestCoalescer::default(),
                 compiling_raws: Arc::new(Mutex::new(HashSet::new())),
                 queued_raws: Arc::new(Mutex::new(HashSet::new())),
+                raw_compile_cancel: Arc::new(Mutex::new(None)),
                 config,
                 restore_request: Mutex::new(None),
                 prepared_backups: Mutex::new(HashMap::new()),
@@ -4201,6 +4249,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             vault_migrate_legacy,
             raw_list,
             raw_compile,
+            raw_compile_cancel,
             raw_skip,
             raw_trash,
             lint_start,
@@ -4254,6 +4303,7 @@ pub fn run(context: tauri::Context<tauri::Wry>) {
             crate::imports::import_discard,
             workspace_settings,
             workspace_close,
+            crate::models::cli_detect,
             crate::models::models_clear,
             crate::models::models_load,
             crate::models::models_test,

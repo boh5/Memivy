@@ -14,7 +14,11 @@ use super::{
 };
 use crate::{
     fs_util::{is_dataless, is_path_evicted_in_icloud, normalize_rel_path, sha256_hex},
-    model::{Message, ModelConfig, ProbeError},
+    model::{
+        LlmBackend, Message, ProbeError,
+        cli::{self, CliPriority, CliStreamEvent},
+        mcp_bridge::{McpToolOutcome, ToolExecutor},
+    },
     vault::{
         ChangeEntry, CommitOpsRequest, OpAction, OpActor, OpReceipt, RawCompileStatus,
         RawListQuery, UndoConflict, UndoConflictReason, VaultError, VaultStore, WikiMutationOp,
@@ -26,6 +30,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -299,7 +307,7 @@ pub fn prescan_vault(
 /// Phase 1 + Phase 2: run a bounded user-triggered Lint audit inside an active Lint discussion turn.
 pub async fn run_lint(
     store: &VaultStore,
-    config: &ModelConfig,
+    backend: &LlmBackend,
     turn_id: &str,
     attempt_id: &str,
     collection_id: Option<&str>,
@@ -341,191 +349,280 @@ pub async fn run_lint(
     };
 
     let defs = tools::lint_tool_definitions();
-    let initial_protocol = if execution.protocol.is_empty() {
-        let mut msgs =
-            build_system_messages(config.provider, &lint_instruction(language), &catalog_block);
-        msgs.push(Message::user(
-            json!({
-                "scope_collection_id": collection_id,
-                "current_time_ms": now_ms(),
-                "deterministic_prescan": prescan,
-                "max_findings": MAX_LINT_FINDINGS,
-                "request": execution.input_text
-            })
-            .to_string(),
-        ));
-        let encoded: Vec<Value> = msgs
-            .into_iter()
-            .map(|m| serde_json::to_value(protocol::Checkpoint::from(m)).unwrap())
-            .collect();
-        state::checkpoint_turn_protocol(store, turn_id, attempt_id, &encoded)
-            .map_err(AgentFailure::from)?;
-        encoded
-    } else {
-        execution.protocol.clone()
-    };
+    let instruction = lint_instruction(language);
+    let user_payload = json!({
+        "scope_collection_id": collection_id,
+        "current_time_ms": now_ms(),
+        "deterministic_prescan": prescan,
+        "max_findings": MAX_LINT_FINDINGS,
+        "request": execution.input_text
+    })
+    .to_string();
 
-    let mut latest_protocol = initial_protocol.clone();
-    let mut payload = state::load_turn_lint_payload(store, turn_id)
-        .ok()
-        .flatten()
-        .map(|(_, p)| p)
-        .unwrap_or_default();
-
-    let final_protocol = protocol::run_tool_loop(
-        config,
-        initial_protocol,
-        &defs,
-        protocol::LoopConfig {
-            max_steps: MAX_LINT_STEPS,
-            timeout: LINT_TIMEOUT,
-            max_wire_bytes: LINT_WIRE_BUDGET,
-        },
-        |event| {
-            match event {
-                protocol::LoopEvent::Text(delta) => {
-                    state::append_turn_text(store, turn_id, attempt_id, delta)
-                        .map_err(|_| ProbeError::InvalidResponse)?;
-                    on_update(DiscussionUpdate {
-                        vault_changed: false,
-                    });
+    let (mut payload, final_evidence) = match backend {
+        LlmBackend::Api(config) => {
+            let initial_protocol = if execution.protocol.is_empty() {
+                if !execution.text.is_empty()
+                    || state::load_turn_lint_payload(store, turn_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    state::reset_turn_for_cli_retry(store, turn_id, attempt_id, true)
+                        .map_err(AgentFailure::from)?;
                 }
-                protocol::LoopEvent::Checkpoint(cp) => {
-                    latest_protocol = cp.to_vec();
-                    state::checkpoint_turn_protocol(store, turn_id, attempt_id, cp)
-                        .map_err(|_| ProbeError::TooLarge)?;
-                }
-                protocol::LoopEvent::BeforeRequest(_) => {
-                    let db = store
-                        .state_db()
-                        .connect()
-                        .map_err(|_| ProbeError::InvalidResponse)?;
-                    state::turn_fence(&db, turn_id, attempt_id)
-                        .map_err(|_| ProbeError::InvalidResponse)?;
-                }
-                protocol::LoopEvent::Tool(call) => {
-                    let staged = state::stage_turn_operation(
-                        store,
-                        turn_id,
-                        attempt_id,
-                        call.id.as_str(),
-                        &call.function.name,
-                        &call.function.arguments,
-                    )
-                    .map_err(|_| ProbeError::InvalidResponse)?;
-                    if let Some(existing) = staged.result {
-                        return Ok(protocol::LoopReply::Tool(existing));
-                    }
+                let mut msgs = build_system_messages(config.provider, &instruction, &catalog_block);
+                msgs.push(Message::user(user_payload));
+                let encoded: Vec<Value> = msgs
+                    .into_iter()
+                    .map(|m| serde_json::to_value(protocol::Checkpoint::from(m)).unwrap())
+                    .collect();
+                state::checkpoint_turn_protocol(store, turn_id, attempt_id, &encoded)
+                    .map_err(AgentFailure::from)?;
+                encoded
+            } else {
+                execution.protocol.clone()
+            };
 
-                    let value = match call.function.name.as_str() {
-                        "wiki_read_index" => serde_json::from_value::<tools::WikiReadIndexArgs>(
-                            call.function.arguments.clone(),
-                        )
-                        .map_err(|_| {
-                            protocol::diagnose_tool_arguments(
-                                &defs,
-                                &call.function.name,
-                                &call.function.arguments,
-                            )
-                            .unwrap_or_else(|| "Invalid wiki_read_index arguments".into())
-                        })
-                        .and_then(|a| tools::exec_wiki_read_index(store, &a))
-                        .unwrap_or_else(|e| json!({"error": e})),
+            let mut latest_protocol = initial_protocol.clone();
+            let mut payload = state::load_turn_lint_payload(store, turn_id)
+                .ok()
+                .flatten()
+                .map(|(_, p)| p)
+                .unwrap_or_default();
 
-                        "wiki_read_pages" => serde_json::from_value::<tools::WikiReadPagesArgs>(
-                            call.function.arguments.clone(),
-                        )
-                        .map_err(|_| {
-                            protocol::diagnose_tool_arguments(
-                                &defs,
-                                &call.function.name,
-                                &call.function.arguments,
-                            )
-                            .unwrap_or_else(|| "Invalid wiki_read_pages arguments".into())
-                        })
-                        .and_then(|a| {
-                            tools::exec_wiki_read_pages(
-                                store,
-                                &a.rel_paths,
-                                a.start_char,
-                                a.max_total_chars,
-                                5,
-                            )
-                        })
-                        .unwrap_or_else(|e| json!({"error": e})),
-
-                        "wiki_search" => serde_json::from_value::<tools::WikiSearchArgs>(
-                            call.function.arguments.clone(),
-                        )
-                        .map_err(|_| {
-                            protocol::diagnose_tool_arguments(
-                                &defs,
-                                &call.function.name,
-                                &call.function.arguments,
-                            )
-                            .unwrap_or_else(|| "Invalid wiki_search arguments".into())
-                        })
-                        .and_then(|a| tools::exec_wiki_search(store, &a))
-                        .unwrap_or_else(|e| json!({"error": e})),
-
-                        "raw_read" => serde_json::from_value::<tools::RawReadArgs>(
-                            call.function.arguments.clone(),
-                        )
-                        .map_err(|_| {
-                            protocol::diagnose_tool_arguments(
-                                &defs,
-                                &call.function.name,
-                                &call.function.arguments,
-                            )
-                            .unwrap_or_else(|| "Invalid raw_read arguments".into())
-                        })
-                        .and_then(|a| tools::exec_raw_read(store, &a))
-                        .unwrap_or_else(|e| json!({"error": e})),
-
-                        "lint_propose_finding" => {
-                            let res = handle_lint_propose_finding(
-                                store,
-                                call.id.as_str(),
-                                &call.function.arguments,
-                                &defs,
-                                &latest_protocol,
-                                &mut payload,
-                            );
-                            let _ = state::save_turn_lint_payload(
+            let final_protocol = protocol::run_tool_loop(
+                config,
+                initial_protocol,
+                &defs,
+                protocol::LoopConfig {
+                    max_steps: MAX_LINT_STEPS,
+                    timeout: LINT_TIMEOUT,
+                    max_wire_bytes: LINT_WIRE_BUDGET,
+                },
+                |event| {
+                    match event {
+                        protocol::LoopEvent::Text(delta) => {
+                            state::append_turn_text(store, turn_id, attempt_id, delta)
+                                .map_err(|_| ProbeError::InvalidResponse)?;
+                            on_update(DiscussionUpdate {
+                                vault_changed: false,
+                            });
+                        }
+                        protocol::LoopEvent::Checkpoint(cp) => {
+                            latest_protocol = cp.to_vec();
+                            state::checkpoint_turn_protocol(store, turn_id, attempt_id, cp)
+                                .map_err(|_| ProbeError::TooLarge)?;
+                        }
+                        protocol::LoopEvent::BeforeRequest(_) => {
+                            let db = store
+                                .state_db()
+                                .connect()
+                                .map_err(|_| ProbeError::InvalidResponse)?;
+                            state::turn_fence(&db, turn_id, attempt_id)
+                                .map_err(|_| ProbeError::InvalidResponse)?;
+                        }
+                        protocol::LoopEvent::Tool(call) => {
+                            let staged = state::stage_turn_operation(
                                 store,
                                 turn_id,
                                 attempt_id,
-                                &payload,
-                            );
-                            res
-                        }
-                        other => json!({
-                            "accepted": false,
-                            "error": protocol::diagnose_tool_arguments(&defs, other, &call.function.arguments)
-                                .unwrap_or_else(|| format!("Unknown tool '{other}'"))
-                        }),
-                    };
+                                call.id.as_str(),
+                                &call.function.name,
+                                &call.function.arguments,
+                            )
+                            .map_err(|_| ProbeError::InvalidResponse)?;
+                            if let Some(existing) = staged.result {
+                                return Ok(protocol::LoopReply::Tool(existing));
+                            }
 
-                    state::complete_turn_operation(
-                        store,
-                        turn_id,
-                        attempt_id,
-                        &staged.operation_id,
-                        &value,
-                        None,
-                    )
-                    .map_err(|_| ProbeError::InvalidResponse)?;
-                    on_update(DiscussionUpdate {
-                        vault_changed: false,
-                    });
-                    return Ok(protocol::LoopReply::Tool(value));
-                }
+                            let mut evidence =
+                                protocol::TurnEvidenceTracker::from_protocol_for_call(
+                                    &latest_protocol,
+                                    call.id.as_str(),
+                                );
+                            let value = execute_lint_tool(
+                                store,
+                                turn_id,
+                                attempt_id,
+                                &call.function.name,
+                                &call.function.arguments,
+                                &defs,
+                                &mut evidence,
+                                &mut payload,
+                            );
+
+                            state::complete_turn_operation(
+                                store,
+                                turn_id,
+                                attempt_id,
+                                &staged.operation_id,
+                                &value,
+                                None,
+                            )
+                            .map_err(|_| ProbeError::InvalidResponse)?;
+                            on_update(DiscussionUpdate {
+                                vault_changed: false,
+                            });
+                            return Ok(protocol::LoopReply::Tool(value));
+                        }
+                    }
+                    Ok(protocol::LoopReply::Continue)
+                },
+            )
+            .await
+            .map_err(AgentFailure::from)?;
+
+            (
+                payload,
+                protocol::TurnEvidenceTracker::from_protocol_all(&final_protocol),
+            )
+        }
+        LlmBackend::Cli(cli_cfg) => {
+            if !execution.text.is_empty()
+                || !execution.protocol.is_empty()
+                || state::load_turn_lint_payload(store, turn_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                state::reset_turn_for_cli_retry(store, turn_id, attempt_id, true)
+                    .map_err(AgentFailure::from)?;
             }
-            Ok(protocol::LoopReply::Continue)
-        },
-    )
-    .await
-    .map_err(AgentFailure::from)?;
+
+            let system_prompt = format!("{instruction}\n\n{catalog_block}");
+            let shared_state = Arc::new(Mutex::new((
+                protocol::TurnEvidenceTracker::default(),
+                LintTurnPayload::default(),
+            )));
+            let cli_cancel = Arc::new(AtomicBool::new(false));
+
+            let store_exec = store.clone();
+            let turn_exec = turn_id.to_owned();
+            let attempt_exec = attempt_id.to_owned();
+            let defs_exec = defs.clone();
+            let state_exec = Arc::clone(&shared_state);
+            let cancel_exec = Arc::clone(&cli_cancel);
+
+            let executor: ToolExecutor = Arc::new(move |tool_name, args| {
+                let fenced = store_exec
+                    .state_db()
+                    .connect()
+                    .and_then(|db| state::turn_fence(&db, &turn_exec, &attempt_exec));
+                if fenced.is_err() {
+                    cancel_exec.store(true, Ordering::SeqCst);
+                    return McpToolOutcome {
+                        value: json!({"error": "Turn cancelled"}),
+                        stop_turn: true,
+                    };
+                }
+                let call_id = Uuid::new_v4().to_string();
+                let Ok(staged) = state::stage_turn_operation(
+                    &store_exec,
+                    &turn_exec,
+                    &attempt_exec,
+                    &call_id,
+                    tool_name,
+                    args,
+                ) else {
+                    cancel_exec.store(true, Ordering::SeqCst);
+                    return McpToolOutcome {
+                        value: json!({"error": "Turn cancelled"}),
+                        stop_turn: true,
+                    };
+                };
+                let value = {
+                    let mut guard = state_exec.lock().unwrap_or_else(|e| e.into_inner());
+                    let (evidence, payload) = &mut *guard;
+                    execute_lint_tool(
+                        &store_exec,
+                        &turn_exec,
+                        &attempt_exec,
+                        tool_name,
+                        args,
+                        &defs_exec,
+                        evidence,
+                        payload,
+                    )
+                };
+                if state::complete_turn_operation(
+                    &store_exec,
+                    &turn_exec,
+                    &attempt_exec,
+                    &staged.operation_id,
+                    &value,
+                    None,
+                )
+                .is_err()
+                {
+                    cancel_exec.store(true, Ordering::SeqCst);
+                }
+                McpToolOutcome {
+                    value,
+                    stop_turn: false,
+                }
+            });
+
+            let cancel_stream = Arc::clone(&cli_cancel);
+            cli::run_cli_agent(
+                cli_cfg,
+                Some(store.vault_root()),
+                CliPriority::Interactive,
+                &system_prompt,
+                &user_payload,
+                defs,
+                MAX_LINT_STEPS,
+                LINT_TIMEOUT,
+                Some(Arc::clone(&cli_cancel)),
+                executor,
+                |event| match event {
+                    CliStreamEvent::Starting => {
+                        if state::set_turn_progress(
+                            store,
+                            turn_id,
+                            attempt_id,
+                            Some("starting_cli"),
+                        )
+                        .is_err()
+                        {
+                            cancel_stream.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        on_update(DiscussionUpdate {
+                            vault_changed: false,
+                        });
+                    }
+                    CliStreamEvent::ToolProgress(tool_name) => {
+                        if state::set_turn_progress(store, turn_id, attempt_id, Some(tool_name))
+                            .is_err()
+                        {
+                            cancel_stream.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        on_update(DiscussionUpdate {
+                            vault_changed: false,
+                        });
+                    }
+                    CliStreamEvent::TextDelta(delta) => {
+                        if state::append_turn_text(store, turn_id, attempt_id, delta).is_err() {
+                            cancel_stream.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        on_update(DiscussionUpdate {
+                            vault_changed: false,
+                        });
+                    }
+                },
+            )
+            .await
+            .map_err(AgentFailure::from)?;
+
+            let mut guard = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            let evidence = std::mem::take(&mut guard.0);
+            let payload = std::mem::take(&mut guard.1);
+            (payload, evidence)
+        }
+    };
 
     let total_prescan_candidates = prescan.bloated_pages.len()
         + prescan.stale_tentative_pages.len()
@@ -542,7 +639,7 @@ pub async fn run_lint(
 
     let _ = store.state_db().set_last_lint_at(now_ms());
     let current = state::turn_execution(store, turn_id).map_err(AgentFailure::from)?;
-    let citations = extract_used_citations(&current.text, &final_protocol);
+    let citations = extract_used_citations(&current.text, &final_evidence);
     state::bind_message_citations(store, turn_id, attempt_id, &citations)
         .map_err(AgentFailure::from)?;
     state::finish_turn(store, turn_id, attempt_id).map_err(AgentFailure::from)?;
@@ -557,12 +654,72 @@ pub async fn run_lint(
     })
 }
 
-fn handle_lint_propose_finding(
+#[allow(clippy::too_many_arguments)]
+fn execute_lint_tool(
     store: &VaultStore,
-    call_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    name: &str,
     arguments: &Value,
     defs: &[crate::model::ToolDefinition],
-    protocol: &[Value],
+    evidence: &mut protocol::TurnEvidenceTracker,
+    payload: &mut LintTurnPayload,
+) -> Value {
+    let value = match name {
+        "wiki_read_index" => serde_json::from_value::<tools::WikiReadIndexArgs>(arguments.clone())
+            .map_err(|_| {
+                protocol::diagnose_tool_arguments(defs, name, arguments)
+                    .unwrap_or_else(|| "Invalid wiki_read_index arguments".into())
+            })
+            .and_then(|a| tools::exec_wiki_read_index(store, &a))
+            .unwrap_or_else(|e| json!({"error": e})),
+
+        "wiki_read_pages" => serde_json::from_value::<tools::WikiReadPagesArgs>(arguments.clone())
+            .map_err(|_| {
+                protocol::diagnose_tool_arguments(defs, name, arguments)
+                    .unwrap_or_else(|| "Invalid wiki_read_pages arguments".into())
+            })
+            .and_then(|a| {
+                tools::exec_wiki_read_pages(store, &a.rel_paths, a.start_char, a.max_total_chars, 5)
+            })
+            .unwrap_or_else(|e| json!({"error": e})),
+
+        "wiki_search" => serde_json::from_value::<tools::WikiSearchArgs>(arguments.clone())
+            .map_err(|_| {
+                protocol::diagnose_tool_arguments(defs, name, arguments)
+                    .unwrap_or_else(|| "Invalid wiki_search arguments".into())
+            })
+            .and_then(|a| tools::exec_wiki_search(store, &a))
+            .unwrap_or_else(|e| json!({"error": e})),
+
+        "raw_read" => serde_json::from_value::<tools::RawReadArgs>(arguments.clone())
+            .map_err(|_| {
+                protocol::diagnose_tool_arguments(defs, name, arguments)
+                    .unwrap_or_else(|| "Invalid raw_read arguments".into())
+            })
+            .and_then(|a| tools::exec_raw_read(store, &a))
+            .unwrap_or_else(|e| json!({"error": e})),
+
+        "lint_propose_finding" => {
+            let res = handle_lint_propose_finding(store, arguments, defs, evidence, payload);
+            let _ = state::save_turn_lint_payload(store, turn_id, attempt_id, payload);
+            res
+        }
+        other => json!({
+            "accepted": false,
+            "error": protocol::diagnose_tool_arguments(defs, other, arguments)
+                .unwrap_or_else(|| format!("Unknown tool '{other}'"))
+        }),
+    };
+    evidence.record_value(&value);
+    value
+}
+
+fn handle_lint_propose_finding(
+    store: &VaultStore,
+    arguments: &Value,
+    defs: &[crate::model::ToolDefinition],
+    evidence: &protocol::TurnEvidenceTracker,
     payload: &mut LintTurnPayload,
 ) -> Value {
     if payload.findings.len() >= MAX_LINT_FINDINGS {
@@ -603,7 +760,7 @@ fn handle_lint_propose_finding(
             || !args
                 .evidence_raw_paths
                 .iter()
-                .all(|rp| protocol::raw_was_read_in_protocol(protocol, rp)))
+                .all(|rp| evidence.raw_was_read(rp)))
     {
         return json!({
             "accepted": false,
@@ -623,8 +780,7 @@ fn handle_lint_propose_finding(
         }
         LintResolutionMode::ProposedOps => {
             let policy = tools::TranslationPolicy {
-                protocol,
-                call_id,
+                evidence,
                 max_ops: 3,
                 restrict_existing_collections: false,
                 enforce_anti_shrinkage: false,
