@@ -7,7 +7,11 @@ use super::{
     wiki_citation_url,
 };
 use crate::{
-    model::{Message, ModelConfig, ProbeError},
+    model::{
+        LlmBackend, Message, ProbeError,
+        cli::{self, CliPriority},
+        mcp_bridge::{McpToolOutcome, ToolExecutor},
+    },
     vault::{
         CommitOpsRequest, FtsSearchRequest, OpAction, OpActor, OpReceipt, RawNoteDetail,
         RawOverrideStatus, SearchScopeKind, VaultError, VaultStore, index_gen,
@@ -28,6 +32,7 @@ use uuid::Uuid;
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_secs(3);
 pub const MAX_COALESCE_BATCH: usize = 3;
 pub const INGEST_TIMEOUT: Duration = Duration::from_secs(45);
+pub const INGEST_CLI_TIMEOUT: Duration = Duration::from_secs(120);
 pub const INGEST_WIRE_BUDGET: usize = 48_000;
 pub const BATCH_MICRO_MAX_NOTES: usize = 3;
 pub const BATCH_MICRO_MAX_BYTES: usize = 16 * 1024;
@@ -189,29 +194,34 @@ impl IngestCoalescer {
 ///   with zero infinite retries; on active UI draft conflict: leaves raw notes cleanly `pending`.
 pub async fn run_ingest(
     store: &VaultStore,
-    config: &ModelConfig,
+    backend: &LlmBackend,
     raw_ids: &[String],
     batch_id: Option<&str>,
     language: &str,
 ) -> Result<IngestOutcome, AgentFailure> {
     run_ingest_with_limits(
         store,
-        config,
+        backend,
         raw_ids,
         batch_id,
         language,
+        CliPriority::Background,
+        None,
         INGEST_MAX_OPS,
         MAX_INGEST_STEPS,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ingest_with_limits(
     store: &VaultStore,
-    config: &ModelConfig,
+    backend: &LlmBackend,
     raw_ids: &[String],
     batch_id: Option<&str>,
     language: &str,
+    priority: CliPriority,
+    cancel: Option<Arc<AtomicBool>>,
     max_ops: usize,
     max_steps: usize,
 ) -> Result<IngestOutcome, AgentFailure> {
@@ -261,322 +271,427 @@ async fn run_ingest_with_limits(
         "## Vault Catalog (index.md)\n{index_md}\n\n## Existing Collections (Ingest may only use these IDs or [])\n{}",
         serde_json::to_string(&allowed_collections).unwrap_or_else(|_| "[]".into())
     );
-    let mut initial_msgs = build_system_messages(
-        config.provider,
-        &ingest_instruction(language, max_ops),
-        &catalog_block,
-    );
-    initial_msgs.push(Message::user(
-        json!({
-            "pending_raw_notes": raw_payloads,
-            "fts_candidate_wiki_hints": candidate_hints
-        })
-        .to_string(),
-    ));
-    let initial_checkpoints: Vec<Value> = initial_msgs
-        .into_iter()
-        .map(|m| serde_json::to_value(protocol::Checkpoint::from(m)).unwrap())
-        .collect();
+    let instruction = ingest_instruction(language, max_ops);
+    let user_payload = json!({
+        "pending_raw_notes": raw_payloads,
+        "fts_candidate_wiki_hints": candidate_hints
+    })
+    .to_string();
 
     let defs = tools::ingest_tool_definitions(max_ops);
-    let mut remaining_raws: Vec<(String, String)> = raws
+    let initial_remaining: Vec<(String, String)> = raws
         .iter()
         .map(|r| (r.record_key.id.clone(), r.record_key.rel_path.clone()))
         .collect();
-    let mut marked_raw_only_ids: Vec<String> = Vec::new();
     let batch_owned = batch_id.map(str::to_owned);
 
-    let mut latest_protocol = initial_checkpoints.clone();
-    let mut outcome: Option<IngestOutcome> = None;
-    let mut deferred_for_draft = false;
+    match backend {
+        LlmBackend::Api(config) => {
+            let mut initial_msgs =
+                build_system_messages(config.provider, &instruction, &catalog_block);
+            initial_msgs.push(Message::user(user_payload));
+            let initial_checkpoints: Vec<Value> = initial_msgs
+                .into_iter()
+                .map(|m| serde_json::to_value(protocol::Checkpoint::from(m)).unwrap())
+                .collect();
 
-    let loop_result = protocol::run_tool_loop(
-        config,
-        initial_checkpoints,
-        &defs,
-        protocol::LoopConfig {
-            max_steps,
-            timeout: INGEST_TIMEOUT,
-            max_wire_bytes: INGEST_WIRE_BUDGET,
-        },
-        |event| {
-            match event {
-                protocol::LoopEvent::Checkpoint(cp) => {
-                    latest_protocol = cp.to_vec();
-                }
-                protocol::LoopEvent::Tool(call) => {
-                    let name = call.function.name.as_str();
-                    let args = &call.function.arguments;
-                    match name {
-                        "wiki_read_pages" => {
-                            let parsed: Result<tools::IngestReadPagesArgs, _> =
-                                serde_json::from_value(args.clone());
-                            let value = match parsed {
-                                Ok(a) => {
-                                    match tools::exec_wiki_read_pages(
-                                        store,
-                                        &a.rel_paths,
-                                        0,
-                                        20_000,
-                                        max_ops,
-                                    ) {
-                                        Ok(v) => v,
-                                        Err(e) => json!({"error": e}),
-                                    }
-                                }
-                                Err(_) => json!({
-                                    "error": protocol::diagnose_tool_arguments(&defs, name, args)
-                                        .unwrap_or_else(|| "Invalid wiki_read_pages arguments".into())
-                                }),
-                            };
-                            return Ok(protocol::LoopReply::Tool(value));
+            let mut remaining_raws = initial_remaining;
+            let mut marked_raw_only_ids: Vec<String> = Vec::new();
+            let mut latest_protocol = initial_checkpoints.clone();
+            let mut outcome: Option<IngestOutcome> = None;
+            let mut deferred_for_draft = false;
+
+            let loop_result = protocol::run_tool_loop(
+                config,
+                initial_checkpoints,
+                &defs,
+                protocol::LoopConfig {
+                    max_steps,
+                    timeout: INGEST_TIMEOUT,
+                    max_wire_bytes: INGEST_WIRE_BUDGET,
+                },
+                |event| {
+                    match event {
+                        protocol::LoopEvent::Checkpoint(cp) => {
+                            latest_protocol = cp.to_vec();
                         }
-                        "wiki_apply_ingest" => {
-                            let parsed: Result<tools::ApplyIngestArgs, _> =
-                                serde_json::from_value(args.clone());
-                            let apply_args = match parsed {
-                                Ok(a) => a,
-                                Err(_) => {
-                                    let diag = protocol::diagnose_tool_arguments(&defs, name, args)
-                                        .unwrap_or_else(|| {
-                                            "Invalid wiki_apply_ingest arguments".into()
-                                        });
-                                    return Ok(protocol::LoopReply::Tool(
-                                        json!({"applied": false, "error": diag}),
-                                    ));
-                                }
-                            };
-                            let remaining_ids: Vec<String> =
-                                remaining_raws.iter().map(|(id, _)| id.clone()).collect();
-                            let remaining_paths: Vec<String> =
-                                remaining_raws.iter().map(|(_, p)| p.clone()).collect();
-                            let flat_ops = tools::ingest_ops_to_flat_write_ops(&apply_args.ops);
-                            let policy = tools::TranslationPolicy {
-                                protocol: &latest_protocol,
-                                call_id: call.id.as_str(),
+                        protocol::LoopEvent::Tool(call) => {
+                            let mut evidence =
+                                protocol::TurnEvidenceTracker::from_protocol_for_call(
+                                    &latest_protocol,
+                                    call.id.as_str(),
+                                );
+                            let (value, stop_turn) = execute_ingest_tool(
+                                store,
+                                call.function.name.as_str(),
+                                &call.function.arguments,
+                                &defs,
+                                &mut evidence,
+                                &mut remaining_raws,
+                                &mut marked_raw_only_ids,
+                                batch_owned.as_deref(),
                                 max_ops,
-                                restrict_existing_collections: true,
-                                enforce_anti_shrinkage: true,
-                                allow_merge: false,
-                                add_sources: &remaining_paths,
-                            };
-                            let mutation_ops = match tools::translate_flat_write_ops(
-                                store, &flat_ops, &policy,
-                            ) {
-                                Ok(ops) => ops,
-                                Err(err) => {
-                                    return Ok(protocol::LoopReply::Tool(
-                                        json!({"applied": false, "error": err}),
-                                    ));
-                                }
-                            };
-
-                            // Check active editor draft conflict before committing so we defer cleanly
-                            // without marking `compile_failed` when the user is editing a target page.
-                            if has_active_draft_for_ops(store, &mutation_ops) {
-                                deferred_for_draft = true;
-                                outcome = Some(IngestOutcome {
-                                    status: IngestStatus::DeferredForDraft,
-                                    raw_ids: remaining_ids,
-                                    raw_only_ids: marked_raw_only_ids.clone(),
-                                    receipt: None,
-                                    reason: Some("Active editor draft on target page".into()),
-                                });
-                                return Ok(protocol::LoopReply::StopWithTool(json!({
-                                    "applied": false,
-                                    "deferred": true,
-                                    "reason": "Target page has an active editor draft; left pending."
-                                })));
-                            }
-
-                            let req = CommitOpsRequest {
-                                request_id: Uuid::new_v4().to_string(),
-                                batch_id: batch_owned.clone(),
-                                turn_id: None,
-                                actor: OpActor::Ai,
-                                action: OpAction::Ingest,
-                                summary: apply_args.summary.chars().take(200).collect(),
-                                raw_ids: remaining_ids.clone(),
-                                consume_draft_key: None,
-                                ops: mutation_ops,
-                            };
-                            match store.apply_ops(&req) {
-                                Ok(receipt) => {
-                                    let pages: Vec<Value> = receipt
-                                        .touched_paths
-                                        .iter()
-                                        .filter_map(|p| store.read_wiki(p).ok())
-                                        .map(|d| {
-                                            json!({
-                                                "rel_path": d.record_key.rel_path,
-                                                "page_id": d.record_key.id,
-                                                "title": d.title,
-                                                "citation_url": wiki_citation_url(&d.record_key.id)
-                                            })
-                                        })
-                                        .collect();
-                                    let res = json!({
-                                        "applied": true,
-                                        "receipt": receipt,
-                                        "pages": pages
-                                    });
-                                    remaining_raws.clear();
-                                    outcome = Some(IngestOutcome {
-                                        status: IngestStatus::Compiled,
-                                        raw_ids: remaining_ids,
-                                        raw_only_ids: marked_raw_only_ids.clone(),
-                                        receipt: Some(receipt),
-                                        reason: None,
-                                    });
-                                    return Ok(protocol::LoopReply::StopWithTool(res));
-                                }
-                                Err(VaultError::Conflict) => {
-                                    return Ok(protocol::LoopReply::Tool(json!({
-                                        "applied": false,
-                                        "error": "Target page changed on disk concurrently. Re-read with wiki_read_pages and retry once."
-                                    })));
-                                }
-                                Err(err) => {
-                                    return Ok(protocol::LoopReply::Tool(json!({
-                                        "applied": false,
-                                        "error": err.to_string()
-                                    })));
-                                }
-                            }
+                                &mut outcome,
+                                &mut deferred_for_draft,
+                            );
+                            return Ok(if stop_turn {
+                                protocol::LoopReply::StopWithTool(value)
+                            } else {
+                                protocol::LoopReply::Tool(value)
+                            });
                         }
-                        "wiki_mark_raw_only" => {
-                            let parsed: Result<tools::MarkRawOnlyArgs, _> =
-                                serde_json::from_value(args.clone());
-                            let mark_args = match parsed {
-                                Ok(a) => a,
-                                Err(_) => {
-                                    let diag = protocol::diagnose_tool_arguments(&defs, name, args)
-                                        .unwrap_or_else(|| {
-                                            "Invalid wiki_mark_raw_only arguments".into()
-                                        });
-                                    return Ok(protocol::LoopReply::Tool(
-                                        json!({"applied": false, "error": diag}),
-                                    ));
-                                }
-                            };
-                            if mark_args.raw_paths.is_empty() {
-                                return Ok(protocol::LoopReply::Tool(json!({
-                                    "applied": false,
-                                    "error": "raw_paths must contain at least one pending raw path from this batch."
-                                })));
-                            }
-                            // Strictly resolve requested `raw_paths` against `remaining_raws` so a
-                            // partial batch skip NEVER silently drops other real notes in the batch!
-                            let mut matched_ids: Vec<String> = Vec::new();
-                            for req_ref in &mark_args.raw_paths {
-                                let trimmed = req_ref.trim();
-                                let found = remaining_raws
-                                    .iter()
-                                    .find(|(rid, rpath)| rpath == trimmed || rid == trimmed)
-                                    .map(|(rid, _)| rid.clone());
-                                match found {
-                                    Some(rid) => {
-                                        if !matched_ids.contains(&rid) {
-                                            matched_ids.push(rid);
-                                        }
-                                    }
-                                    None => {
-                                        let allowed: Vec<&str> = remaining_raws
-                                            .iter()
-                                            .map(|(_, p)| p.as_str())
-                                            .collect();
-                                        return Ok(protocol::LoopReply::Tool(json!({
-                                            "applied": false,
-                                            "error": format!(
-                                                "Unknown or already handled raw path '{trimmed}'. Remaining raw_paths in this batch: [{}].",
-                                                allowed.join(", ")
-                                            )
-                                        })));
-                                    }
-                                }
-                            }
-                            for rid in &matched_ids {
-                                if let Err(e) = store.set_raw_override(
-                                    rid,
-                                    RawOverrideStatus::RawOnly,
-                                    &mark_args.reason,
-                                    None,
-                                ) {
-                                    return Ok(protocol::LoopReply::Tool(
-                                        json!({"applied": false, "error": e.to_string()}),
-                                    ));
-                                }
-                                let _ = store.clear_compile_error(rid);
-                                if !marked_raw_only_ids.contains(rid) {
-                                    marked_raw_only_ids.push(rid.clone());
-                                }
-                            }
-                            remaining_raws.retain(|(rid, _)| !matched_ids.contains(rid));
-                            if remaining_raws.is_empty() {
-                                outcome = Some(IngestOutcome {
-                                    status: IngestStatus::RawOnly,
-                                    raw_ids: Vec::new(),
-                                    raw_only_ids: marked_raw_only_ids.clone(),
-                                    receipt: None,
-                                    reason: Some(mark_args.reason.clone()),
-                                });
-                                return Ok(protocol::LoopReply::StopWithTool(json!({
-                                    "applied": true,
-                                    "status": "raw_only",
-                                    "marked_raw_ids": matched_ids,
-                                    "remaining_raw_paths": [],
-                                    "reason": mark_args.reason
-                                })));
-                            }
-                            let left: Vec<&str> =
-                                remaining_raws.iter().map(|(_, p)| p.as_str()).collect();
-                            return Ok(protocol::LoopReply::Tool(json!({
-                                "applied": true,
-                                "status": "raw_only_partial",
-                                "marked_raw_ids": matched_ids,
-                                "remaining_raw_paths": left,
-                                "note": "Remaining pending raw note(s) in this batch still need wiki_apply_ingest (or wiki_mark_raw_only)."
-                            })));
-                        }
-                        _ => {
-                            let diag = protocol::diagnose_tool_arguments(&defs, name, args)
-                                .unwrap_or_else(|| format!("Unknown tool '{name}'"));
-                            return Ok(protocol::LoopReply::Tool(
-                                json!({"applied": false, "error": diag}),
-                            ));
-                        }
+                        protocol::LoopEvent::Text(_) | protocol::LoopEvent::BeforeRequest(_) => {}
                     }
-                }
-                protocol::LoopEvent::Text(_) | protocol::LoopEvent::BeforeRequest(_) => {}
+                    Ok(protocol::LoopReply::Continue)
+                },
+            )
+            .await;
+
+            if let Some(final_outcome) = outcome {
+                return Ok(final_outcome);
             }
-            Ok(protocol::LoopReply::Continue)
-        },
-    )
-    .await;
 
-    if let Some(final_outcome) = outcome {
-        return Ok(final_outcome);
-    }
+            let failure = match loop_result {
+                Ok(_) => AgentFailure::InvalidAnswer,
+                Err(ProbeError::Network) => AgentFailure::Network,
+                Err(err) => AgentFailure::from(err),
+            };
+            if !deferred_for_draft && failure != AgentFailure::Cancelled {
+                for (rid, _) in &remaining_raws {
+                    let _ = store.record_compile_error(rid, failure.code());
+                }
+            }
+            Err(failure)
+        }
+        LlmBackend::Cli(cli_cfg) => {
+            struct IngestCliState {
+                evidence: protocol::TurnEvidenceTracker,
+                remaining_raws: Vec<(String, String)>,
+                marked_raw_only_ids: Vec<String>,
+                outcome: Option<IngestOutcome>,
+                deferred_for_draft: bool,
+            }
 
-    let failure = match loop_result {
-        Ok(_) => AgentFailure::InvalidAnswer,
-        Err(ProbeError::Network) => AgentFailure::Network,
-        Err(err) => AgentFailure::from(err),
-    };
-    if !deferred_for_draft {
-        for (rid, _) in &remaining_raws {
-            let _ = store.record_compile_error(rid, failure.code());
+            let shared = Arc::new(Mutex::new(IngestCliState {
+                evidence: protocol::TurnEvidenceTracker::default(),
+                remaining_raws: initial_remaining,
+                marked_raw_only_ids: Vec::new(),
+                outcome: None,
+                deferred_for_draft: false,
+            }));
+            let store_clone = store.clone();
+            let defs_clone = defs.clone();
+            let shared_exec = Arc::clone(&shared);
+            let batch_exec = batch_owned.clone();
+
+            let executor: ToolExecutor = Arc::new(move |tool_name, args| {
+                let mut guard = shared_exec.lock().unwrap_or_else(|e| e.into_inner());
+                let IngestCliState {
+                    evidence,
+                    remaining_raws,
+                    marked_raw_only_ids,
+                    outcome,
+                    deferred_for_draft,
+                } = &mut *guard;
+                let (value, stop_turn) = execute_ingest_tool(
+                    &store_clone,
+                    tool_name,
+                    args,
+                    &defs_clone,
+                    evidence,
+                    remaining_raws,
+                    marked_raw_only_ids,
+                    batch_exec.as_deref(),
+                    max_ops,
+                    outcome,
+                    deferred_for_draft,
+                );
+                McpToolOutcome { value, stop_turn }
+            });
+
+            let system_prompt = format!("{instruction}\n\n{catalog_block}");
+            let cli_res = cli::run_cli_agent(
+                cli_cfg,
+                Some(store.vault_root()),
+                priority,
+                &system_prompt,
+                &user_payload,
+                defs,
+                max_steps.saturating_add(1),
+                INGEST_CLI_TIMEOUT,
+                cancel,
+                executor,
+                |_| {},
+            )
+            .await;
+
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(final_outcome) = guard.outcome.take() {
+                return Ok(final_outcome);
+            }
+
+            let failure = match cli_res {
+                Ok(_) => AgentFailure::InvalidAnswer,
+                Err(err) => AgentFailure::from(err),
+            };
+            if !guard.deferred_for_draft && failure != AgentFailure::Cancelled {
+                for (rid, _) in &guard.remaining_raws {
+                    let _ = store.record_compile_error(rid, failure.code());
+                }
+            }
+            Err(failure)
         }
     }
-    Err(failure)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ingest_tool(
+    store: &VaultStore,
+    name: &str,
+    args: &Value,
+    defs: &[crate::model::ToolDefinition],
+    evidence: &mut protocol::TurnEvidenceTracker,
+    remaining_raws: &mut Vec<(String, String)>,
+    marked_raw_only_ids: &mut Vec<String>,
+    batch_owned: Option<&str>,
+    max_ops: usize,
+    outcome: &mut Option<IngestOutcome>,
+    deferred_for_draft: &mut bool,
+) -> (Value, bool) {
+    if outcome.is_some() {
+        return (
+            json!({"applied": false, "error": "Ingest already finalized for this turn."}),
+            true,
+        );
+    }
+    match name {
+        "wiki_read_pages" => {
+            let parsed: Result<tools::IngestReadPagesArgs, _> =
+                serde_json::from_value(args.clone());
+            let value = match parsed {
+                Ok(a) => match tools::exec_wiki_read_pages(store, &a.rel_paths, 0, 20_000, max_ops)
+                {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e}),
+                },
+                Err(_) => json!({
+                    "error": protocol::diagnose_tool_arguments(defs, name, args)
+                        .unwrap_or_else(|| "Invalid wiki_read_pages arguments".into())
+                }),
+            };
+            evidence.record_value(&value);
+            (value, false)
+        }
+        "wiki_apply_ingest" => {
+            let parsed: Result<tools::ApplyIngestArgs, _> = serde_json::from_value(args.clone());
+            let apply_args = match parsed {
+                Ok(a) => a,
+                Err(_) => {
+                    let diag = protocol::diagnose_tool_arguments(defs, name, args)
+                        .unwrap_or_else(|| "Invalid wiki_apply_ingest arguments".into());
+                    return (json!({"applied": false, "error": diag}), false);
+                }
+            };
+            let remaining_ids: Vec<String> =
+                remaining_raws.iter().map(|(id, _)| id.clone()).collect();
+            let remaining_paths: Vec<String> =
+                remaining_raws.iter().map(|(_, p)| p.clone()).collect();
+            let flat_ops = tools::ingest_ops_to_flat_write_ops(&apply_args.ops);
+            let policy = tools::TranslationPolicy {
+                evidence,
+                max_ops,
+                restrict_existing_collections: true,
+                enforce_anti_shrinkage: true,
+                allow_merge: false,
+                add_sources: &remaining_paths,
+            };
+            let mutation_ops = match tools::translate_flat_write_ops(store, &flat_ops, &policy) {
+                Ok(ops) => ops,
+                Err(err) => {
+                    return (json!({"applied": false, "error": err}), false);
+                }
+            };
+
+            // Check active editor draft conflict before committing so we defer cleanly
+            // without marking `compile_failed` when the user is editing a target page.
+            if has_active_draft_for_ops(store, &mutation_ops) {
+                *deferred_for_draft = true;
+                *outcome = Some(IngestOutcome {
+                    status: IngestStatus::DeferredForDraft,
+                    raw_ids: remaining_ids,
+                    raw_only_ids: marked_raw_only_ids.clone(),
+                    receipt: None,
+                    reason: Some("Active editor draft on target page".into()),
+                });
+                return (
+                    json!({
+                        "applied": false,
+                        "deferred": true,
+                        "reason": "Target page has an active editor draft; left pending."
+                    }),
+                    true,
+                );
+            }
+
+            let req = CommitOpsRequest {
+                request_id: Uuid::new_v4().to_string(),
+                batch_id: batch_owned.map(str::to_owned),
+                turn_id: None,
+                actor: OpActor::Ai,
+                action: OpAction::Ingest,
+                summary: apply_args.summary.chars().take(200).collect(),
+                raw_ids: remaining_ids.clone(),
+                consume_draft_key: None,
+                ops: mutation_ops,
+            };
+            match store.apply_ops(&req) {
+                Ok(receipt) => {
+                    let pages: Vec<Value> = receipt
+                        .touched_paths
+                        .iter()
+                        .filter_map(|p| store.read_wiki(p).ok())
+                        .map(|d| {
+                            json!({
+                                "rel_path": d.record_key.rel_path,
+                                "page_id": d.record_key.id,
+                                "title": d.title,
+                                "citation_url": wiki_citation_url(&d.record_key.id)
+                            })
+                        })
+                        .collect();
+                    let res = json!({
+                        "applied": true,
+                        "receipt": receipt,
+                        "pages": pages
+                    });
+                    remaining_raws.clear();
+                    *outcome = Some(IngestOutcome {
+                        status: IngestStatus::Compiled,
+                        raw_ids: remaining_ids,
+                        raw_only_ids: marked_raw_only_ids.clone(),
+                        receipt: Some(receipt),
+                        reason: None,
+                    });
+                    (res, true)
+                }
+                Err(VaultError::Conflict) => (
+                    json!({
+                        "applied": false,
+                        "error": "Target page changed on disk concurrently. Re-read with wiki_read_pages and retry once."
+                    }),
+                    false,
+                ),
+                Err(err) => (json!({"applied": false, "error": err.to_string()}), false),
+            }
+        }
+        "wiki_mark_raw_only" => {
+            let parsed: Result<tools::MarkRawOnlyArgs, _> = serde_json::from_value(args.clone());
+            let mark_args = match parsed {
+                Ok(a) => a,
+                Err(_) => {
+                    let diag = protocol::diagnose_tool_arguments(defs, name, args)
+                        .unwrap_or_else(|| "Invalid wiki_mark_raw_only arguments".into());
+                    return (json!({"applied": false, "error": diag}), false);
+                }
+            };
+            if mark_args.raw_paths.is_empty() {
+                return (
+                    json!({
+                        "applied": false,
+                        "error": "raw_paths must contain at least one pending raw path from this batch."
+                    }),
+                    false,
+                );
+            }
+            // Strictly resolve requested `raw_paths` against `remaining_raws` so a
+            // partial batch skip NEVER silently drops other real notes in the batch!
+            let mut matched_ids: Vec<String> = Vec::new();
+            for req_ref in &mark_args.raw_paths {
+                let trimmed = req_ref.trim();
+                let found = remaining_raws
+                    .iter()
+                    .find(|(rid, rpath)| rpath == trimmed || rid == trimmed)
+                    .map(|(rid, _)| rid.clone());
+                match found {
+                    Some(rid) => {
+                        if !matched_ids.contains(&rid) {
+                            matched_ids.push(rid);
+                        }
+                    }
+                    None => {
+                        let allowed: Vec<&str> =
+                            remaining_raws.iter().map(|(_, p)| p.as_str()).collect();
+                        return (
+                            json!({
+                                "applied": false,
+                                "error": format!(
+                                    "Unknown or already handled raw path '{trimmed}'. Remaining raw_paths in this batch: [{}].",
+                                    allowed.join(", ")
+                                )
+                            }),
+                            false,
+                        );
+                    }
+                }
+            }
+            for rid in &matched_ids {
+                if let Err(e) =
+                    store.set_raw_override(rid, RawOverrideStatus::RawOnly, &mark_args.reason, None)
+                {
+                    return (json!({"applied": false, "error": e.to_string()}), false);
+                }
+                let _ = store.clear_compile_error(rid);
+                if !marked_raw_only_ids.contains(rid) {
+                    marked_raw_only_ids.push(rid.clone());
+                }
+            }
+            remaining_raws.retain(|(rid, _)| !matched_ids.contains(rid));
+            if remaining_raws.is_empty() {
+                *outcome = Some(IngestOutcome {
+                    status: IngestStatus::RawOnly,
+                    raw_ids: Vec::new(),
+                    raw_only_ids: marked_raw_only_ids.clone(),
+                    receipt: None,
+                    reason: Some(mark_args.reason.clone()),
+                });
+                return (
+                    json!({
+                        "applied": true,
+                        "status": "raw_only",
+                        "marked_raw_ids": matched_ids,
+                        "remaining_raw_paths": [],
+                        "reason": mark_args.reason
+                    }),
+                    true,
+                );
+            }
+            let left: Vec<&str> = remaining_raws.iter().map(|(_, p)| p.as_str()).collect();
+            (
+                json!({
+                    "applied": true,
+                    "status": "raw_only_partial",
+                    "marked_raw_ids": matched_ids,
+                    "remaining_raw_paths": left,
+                    "note": "Remaining pending raw note(s) in this batch still need wiki_apply_ingest (or wiki_mark_raw_only)."
+                }),
+                false,
+            )
+        }
+        _ => {
+            let diag = protocol::diagnose_tool_arguments(defs, name, args)
+                .unwrap_or_else(|| format!("Unknown tool '{name}'"));
+            (json!({"applied": false, "error": diag}), false)
+        }
+    }
 }
 
 /// Sequential micro-batch compile for multi-file imports or "Compile All Pending".
 /// Groups up to 3 small notes (`<= 16 KiB` combined; large notes run solo), shares one `batch_id`,
-/// and checks `cancel` between batches so already-committed batches remain durable.
+/// checks `cancel` between & during batches, and circuit-breaks on fatal auth/quota/CLI failures
+/// so already-committed batches remain durable and untouched notes stay cleanly `pending`.
 pub async fn run_batch_ingest(
     store: &VaultStore,
-    config: &ModelConfig,
+    backend: &LlmBackend,
     raw_ids: &[String],
     language: &str,
     cancel: Option<Arc<AtomicBool>>,
@@ -593,23 +708,25 @@ pub async fn run_batch_ingest(
     let mut failed_raw_ids = Vec::new();
     let mut remaining_raw_ids = Vec::new();
     let mut cancelled = false;
+    let mut circuit_broken = false;
 
     for (idx, chunk) in micro_batches.into_iter().enumerate() {
-        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            cancelled = true;
-            remaining_raw_ids.extend(chunk);
-            continue;
-        }
-        if cancelled {
+        if cancelled || circuit_broken || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            if !circuit_broken {
+                cancelled = true;
+            }
             remaining_raw_ids.extend(chunk);
             continue;
         }
         match run_ingest_with_limits(
             store,
-            config,
+            backend,
             &chunk,
             Some(&batch_id),
             language,
+            CliPriority::Interactive,
+            cancel.clone(),
             INGEST_BATCH_MAX_OPS,
             MAX_INGEST_BATCH_STEPS,
         )
@@ -631,9 +748,24 @@ pub async fn run_batch_ingest(
                     deferred_raw_ids.extend(outcome.raw_ids);
                 }
             },
+            Err(AgentFailure::Cancelled) => {
+                cancelled = true;
+                remaining_raw_ids.extend(chunk);
+            }
             Err(err) => {
+                let fatal = matches!(
+                    err,
+                    AgentFailure::Authentication
+                        | AgentFailure::RateLimit
+                        | AgentFailure::CliNotFound
+                        | AgentFailure::CliAuthRequired
+                        | AgentFailure::CliSecurityViolation
+                );
                 for rid in chunk {
                     failed_raw_ids.push((rid, err.code().to_owned()));
+                }
+                if fatal {
+                    circuit_broken = true;
                 }
             }
         }

@@ -319,6 +319,7 @@ export function LintProposalCard({
 
 const failures: Record<string, UiMessage> = {
   network: message("errors", "model_network"),
+  authentication: message("errors", "model_authentication"),
   rate_limit: message("errors", "model_rate_limit"),
   invalid_answer: message("errors", "discussion_invalid_answer"),
   source_unavailable: message("errors", "discussion_source_unavailable"),
@@ -327,11 +328,22 @@ const failures: Record<string, UiMessage> = {
   model_required: message("errors", "agent_model_required"),
   model_configuration: message("errors", "agent_model_required"),
   agent_budget: message("errors", "agent_budget"),
+  cli_not_found: message("errors", "cli_not_found"),
+  cli_auth_required: message("errors", "cli_auth_required"),
+  cli_security_violation: message("errors", "cli_security_violation"),
   changes_undone: message("workspace", "input.changesUndone"),
 };
 
 const progressLabels = {
   preparing: "input.preparing",
+  starting_cli: "input.startingCli",
+  wiki_read_index: "input.scanningIndex",
+  wiki_read_pages: "input.readingMemory",
+  wiki_search: "input.recalling",
+  raw_read: "input.readingMemory",
+  wiki_write_pages: "input.updatingMemory",
+  undo_receipt: "input.undoingChanges",
+  lint_propose_finding: "input.checkingConsistency",
   search_memories: "input.recalling",
   list_memories: "input.recalling",
   read_memory: "input.readingMemory",

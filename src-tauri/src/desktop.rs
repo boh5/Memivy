@@ -1351,6 +1351,7 @@ fn finish_quit(app: &tauri::AppHandle) {
     app.state::<Workspace>()
         .exiting
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    memivy_core::model::cli::kill_all_active_cli_processes();
     if !termination::reply(true) {
         app.exit(0);
     }

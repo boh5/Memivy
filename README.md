@@ -52,16 +52,15 @@ A result ending in `OK` means the file passed verification.
 
 ### 2. Set up your AI assistant
 
-Have your provider’s API address, model ID, and API key ready. Choose a model that supports tool calling so Memivy can find and organize your memories.
+Choose either **Local CLI** (reuse an already signed-in official CLI on this Mac: **Codex CLI**, **Antigravity CLI (`agy`)**, **Claude Code**, or **Gemini CLI**) or **Online API** (official provider, relay, or self-hosted endpoint with tool calling).
 
 ![Set up your AI assistant: choose an API type, enter your settings, test, and save](docs/media/en/ai-setup.gif)
 
 1. Open **Settings → AI & models → AI assistant**.
-2. Follow your provider's instructions to choose the API type: **OpenAI Compatible**, **OpenAI Responses**, **Anthropic**, or **Google Gemini**.
-3. Enter the **API address**, **Model ID**, and **API Key** from your provider.
-4. Click **Test connection**, then **Save settings** once the test passes.
+2. Choose **Local CLI** to pick an installed CLI, model, and reasoning effort—or choose **Online API** and enter your **Provider**, **API address**, **Model ID**, and **API Key**.
+3. Click **Test connection**, then **Save settings** once the test passes.
 
-Your model provider handles API usage and billing.
+Your chosen CLI subscription or API provider handles model usage and billing.
 
 ### 3. Enable local voice input (optional)
 

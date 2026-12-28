@@ -49,6 +49,7 @@ impl From<AgentFailure> for HostError {
     fn from(value: AgentFailure) -> Self {
         Self::new(match value {
             AgentFailure::Network => "model_network",
+            AgentFailure::Authentication => "model_authentication",
             AgentFailure::RateLimit => "model_rate_limit",
             AgentFailure::InvalidAnswer => "discussion_invalid_answer",
             AgentFailure::SourceUnavailable => "discussion_source_unavailable",
@@ -56,6 +57,10 @@ impl From<AgentFailure> for HostError {
             AgentFailure::Budget => "agent_budget",
             AgentFailure::Conflict => "conflict",
             AgentFailure::CloudFileUnavailable => "cloud_file_unavailable",
+            AgentFailure::CliNotFound => "cli_not_found",
+            AgentFailure::CliAuthRequired => "cli_auth_required",
+            AgentFailure::CliSecurityViolation => "cli_security_violation",
+            AgentFailure::Cancelled => "cancelled",
         })
     }
 }
@@ -73,6 +78,10 @@ impl From<ProbeError> for HostError {
             ProbeError::InvalidResponse => "model_invalid_response",
             ProbeError::Truncated => "model_truncated",
             ProbeError::ToolsUnsupported => "model_tools_unsupported",
+            ProbeError::CliNotFound => "cli_not_found",
+            ProbeError::CliAuthRequired => "cli_auth_required",
+            ProbeError::CliSecurityViolation => "cli_security_violation",
+            ProbeError::Cancelled => "cancelled",
         })
     }
 }
@@ -90,6 +99,10 @@ pub const KNOWN_CODES: &[&str] = &[
     "capture_source_required",
     "capture_window_required",
     "capture_window_unavailable",
+    "cli_auth_required",
+    "cli_not_found",
+    "cli_path_invalid",
+    "cli_security_violation",
     "cloud_file_unavailable",
     "collection_name",
     "configuration_conflict",
@@ -188,6 +201,7 @@ pub const KNOWN_CODES: &[&str] = &[
     "model_test_agent",
     "model_test_agent_unsupported",
     "model_test_basic",
+    "model_test_cli_ready",
     "model_test_enhanced",
     "model_test_failed",
     "model_test_required",

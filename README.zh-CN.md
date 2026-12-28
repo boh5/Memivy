@@ -49,16 +49,15 @@ shasum -a 256 -c Memivy_*.dmg.sha256
 
 ### 2. 配置 AI 助手
 
-准备好你常用的模型服务商提供的 API 地址、模型 ID 和 API Key。请选择支持工具调用的模型，Memivy 需要用它来查找和整理记忆。
+可二选一：**本机 CLI**（复用电脑上已登录的官方 CLI，如 **Codex CLI**、**Antigravity CLI (`agy`)**、**Claude Code** 或 **Gemini CLI**，无需配置 API Key）或 **在线 API**（官方接口、中转站或支持工具调用的自部署接口）。
 
 ![配置 AI 助手：选择协议、填写参数、测试连接并保存](docs/media/zh/ai-setup.gif)
 
 1. 打开 **设置 → AI 与模型 → AI 助手**。
-2. 按服务商的说明选择服务协议：**OpenAI 兼容**、**OpenAI Responses**、**Anthropic** 或 **Google Gemini**。
-3. 填入服务商提供的 **API 地址**、**模型 ID** 和 **API Key**。
-4. 点击 **测试连接**，通过后点击 **保存设置**。
+2. 选择 **本机 CLI** 挑选已检测到的 CLI、模型和思考强度；或选择 **在线 API** 填写 **服务协议**、**API 地址**、**模型 ID** 和 **API Key**。
+3. 点击 **测试连接**，通过后点击 **保存设置**。
 
-API 用量和费用由你接入的服务商结算。
+模型用量和费用由你使用的官方 CLI 订阅或 API 服务商结算。
 
 ### 3. 开启本地语音输入（可选）
 

@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { Icon } from "../ui";
 import { native } from "./api";
-import { modelNames, type Kind, type Models } from "./modelTypes";
+import { cliAgentMeta, cliModelDisplayName, modelNames, type Kind, type Models } from "./modelTypes";
 import type { VoiceStatus } from "./useVoice";
 
 /** Presentation only. Settings owns model reads, drafts and navigation. */
@@ -36,7 +36,18 @@ export default function ModelOverview({
                   ? t("voice.status.needsCheck")
                   : t(enabled ? "status.enabled" : "status.disabled")
             : t(enabled ? "status.configured" : "status.notConfigured");
-        const model = binding?.source === "local" ? "Qwen3-ASR · 0.6B" : binding?.model;
+        const model =
+          binding?.source === "local"
+            ? "Qwen3-ASR · 0.6B"
+            : binding?.source === "cli"
+              ? binding.cli_agent
+                ? `${cliAgentMeta[binding.cli_agent].name} · ${
+                    binding.cli_model?.trim()
+                      ? cliModelDisplayName(binding.cli_agent, binding.cli_model)
+                      : t("capability.cliDefaultModel")
+                  }`
+                : t("capability.cliMode")
+              : binding?.model;
         return (
           <section key={kind} className="model-capability" aria-labelledby={`model-${kind}`}>
             <div className="model-cap-icon">

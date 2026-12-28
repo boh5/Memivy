@@ -252,6 +252,7 @@ pub(crate) fn finish_restart(app: &tauri::AppHandle) -> bool {
                 app.state::<Workspace>()
                     .exiting
                     .store(true, Ordering::Relaxed);
+                memivy_core::model::cli::kill_all_active_cli_processes();
                 app.request_restart();
             }
             Err(error) => {

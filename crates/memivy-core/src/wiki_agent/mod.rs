@@ -56,6 +56,8 @@ pub const MAX_LINT_FINDINGS: usize = 5;
 pub enum AgentFailure {
     #[error("Model request timed out or failed to connect")]
     Network,
+    #[error("Model authentication failed")]
+    Authentication,
     #[error("Model provider rate limit exceeded")]
     RateLimit,
     #[error("Model returned an invalid or unexpected response")]
@@ -70,12 +72,21 @@ pub enum AgentFailure {
     Conflict,
     #[error("A required file is stored in iCloud Drive and not downloaded locally")]
     CloudFileUnavailable,
+    #[error("The configured local CLI tool could not be found")]
+    CliNotFound,
+    #[error("The local CLI tool is not signed in")]
+    CliAuthRequired,
+    #[error("The local CLI tool attempted an unauthorized built-in tool call")]
+    CliSecurityViolation,
+    #[error("The operation was cancelled")]
+    Cancelled,
 }
 
 impl AgentFailure {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Network => "network",
+            Self::Authentication => "authentication",
             Self::RateLimit => "rate_limit",
             Self::InvalidAnswer => "invalid_answer",
             Self::SourceUnavailable => "source_unavailable",
@@ -83,6 +94,10 @@ impl AgentFailure {
             Self::Budget => "agent_budget",
             Self::Conflict => "conflict",
             Self::CloudFileUnavailable => "cloud_file_unavailable",
+            Self::CliNotFound => "cli_not_found",
+            Self::CliAuthRequired => "cli_auth_required",
+            Self::CliSecurityViolation => "cli_security_violation",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -91,9 +106,14 @@ impl From<ProbeError> for AgentFailure {
     fn from(error: ProbeError) -> Self {
         match error {
             ProbeError::Network | ProbeError::Status(500..=599) => Self::Network,
+            ProbeError::Status(401 | 403) => Self::Authentication,
             ProbeError::Status(429) => Self::RateLimit,
             ProbeError::ToolsUnsupported => Self::ToolsUnsupported,
             ProbeError::TooLarge | ProbeError::Truncated => Self::Budget,
+            ProbeError::CliNotFound => Self::CliNotFound,
+            ProbeError::CliAuthRequired => Self::CliAuthRequired,
+            ProbeError::CliSecurityViolation => Self::CliSecurityViolation,
+            ProbeError::Cancelled => Self::Cancelled,
             _ => Self::InvalidAnswer,
         }
     }

@@ -1,7 +1,7 @@
 use crate::errors::HostError;
 use crate::workspace::{HostResult, Workspace, require_main};
 use memivy_core::{
-    model::ModelConfig,
+    model::{LlmBackend, ModelConfig, cli::DetectedCli},
     models::{Binding, ModelSettings, Source},
 };
 use serde::Serialize;
@@ -61,14 +61,23 @@ pub(crate) fn load(state: &Workspace) -> HostResult<ModelSettings> {
     ModelSettings::with_legacy(&state.app_dir, &state.config).map_err(HostError::from)
 }
 
-pub(crate) fn read_llm(state: &Workspace) -> HostResult<ModelConfig> {
+pub(crate) fn read_llm(state: &Workspace) -> HostResult<LlmBackend> {
     if ModelSettings::exists(&state.app_dir) {
         ModelSettings::read(&state.app_dir)?
-            .llm_config()
+            .llm_backend()
             .map_err(HostError::from)
     } else {
-        ModelConfig::read(&state.config).map_err(HostError::from)
+        ModelConfig::read(&state.config)
+            .map(LlmBackend::Api)
+            .map_err(HostError::from)
     }
+}
+
+#[tauri::command]
+pub(crate) async fn cli_detect(window: tauri::WebviewWindow) -> HostResult<Vec<DetectedCli>> {
+    let _update_work = crate::updates::work()?;
+    require_main(&window)?;
+    Ok(memivy_core::model::cli::detect_installed_clis().await)
 }
 
 fn changed(window: &tauri::WebviewWindow) {
@@ -96,11 +105,41 @@ pub(crate) struct TestResult {
 }
 
 fn prepare_binding(binding: &mut Binding, previous: Option<&Binding>) {
+    if binding.source == Source::Cli {
+        binding.base_url.clear();
+        binding.model.clear();
+        binding.api_key = None;
+        binding.cli_model = binding
+            .cli_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        binding.cli_binary_path = binding
+            .cli_binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if !binding
+            .cli_agent
+            .is_some_and(memivy_core::model::CliAgent::supports_reasoning_effort)
+        {
+            binding.cli_reasoning_effort = None;
+        }
+        return;
+    }
+    binding.cli_agent = None;
+    binding.cli_model = None;
+    binding.cli_binary_path = None;
+    binding.cli_reasoning_effort = None;
     binding.base_url = binding.base_url.trim().trim_end_matches('/').to_string();
     if binding.api_key.is_none() {
         binding.api_key = previous
             .filter(|b| {
-                b.provider == binding.provider
+                b.source == Source::Service
+                    && binding.source == Source::Service
+                    && b.provider == binding.provider
                     && b.base_url.trim().trim_end_matches('/') == binding.base_url
             })
             .and_then(|b| b.api_key.clone());
@@ -131,10 +170,25 @@ pub(crate) async fn models_test(
         _ => return Err(HostError::new("invalid")),
     };
     prepare_binding(&mut binding, previous);
-    let m = binding.model_config()?;
     let message_params = serde_json::json!({});
     let message = match kind.as_str() {
+        "llm" if binding.source == Source::Cli => {
+            let cli_cfg = binding.cli_config()?;
+            let store = state.store();
+            if let Some(ref p) = cli_cfg.binary_path {
+                memivy_core::model::cli::validate_binary_path_with_vault(
+                    std::path::Path::new(p),
+                    Some(store.vault_root()),
+                )
+                .map_err(|_| HostError::new("cli_path_invalid"))?;
+            }
+            memivy_core::model::cli::probe(&cli_cfg, Some(store.vault_root()))
+                .await
+                .map_err(HostError::from)?;
+            "model_test_cli_ready".to_string()
+        }
         "llm" => {
+            let m = binding.model_config()?;
             let c = memivy_core::model::tools::probe(&m)
                 .await
                 .map_err(HostError::from)?;
@@ -146,6 +200,10 @@ pub(crate) async fn models_test(
             .to_string()
         }
         "voice" => {
+            if binding.source == Source::Cli {
+                return Err(HostError::new("model_configuration"));
+            }
+            let m = binding.model_config()?;
             crate::updates::spawn_blocking(move || {
                 memivy_core::models::transcribe(&m, &vec![0.; 16000])
             })
@@ -205,6 +263,7 @@ pub(crate) async fn models_apply(
     token: Option<String>,
     _confirmed: Option<bool>,
     auto_compile: Option<bool>,
+    clear_binding: Option<bool>,
 ) -> HostResult<View> {
     let _update_work = crate::updates::work()?;
     require_main(&window)?;
@@ -241,24 +300,44 @@ pub(crate) async fn models_apply(
             if binding.as_ref().is_some_and(|b| b.source == Source::Local) {
                 return Err(HostError::new("model_configuration"));
             }
-            if let Some(b) = &mut binding {
-                prepare_binding(b, r.llm.as_ref());
-                b.model_config()?;
-                r.llm = Some(b.clone());
-                r.save(&root, &revision)?;
-            } else if auto_compile.is_none() {
-                // Explicit disable/clear of LLM binding when not merely toggling auto_compile.
+            if clear_binding == Some(true) || (binding.is_none() && auto_compile.is_none()) {
                 r.llm = None;
                 r.save(&root, &revision)?;
+            } else if let Some(b) = &mut binding {
+                let was_cli = r
+                    .llm
+                    .as_ref()
+                    .is_some_and(|prev| prev.source == Source::Cli);
+                prepare_binding(b, r.llm.as_ref());
+                if b.source == Source::Cli {
+                    let cli_cfg = b.cli_config()?;
+                    if let Some(ref p) = cli_cfg.binary_path {
+                        memivy_core::model::cli::validate_binary_path_with_vault(
+                            std::path::Path::new(p),
+                            Some(store.vault_root()),
+                        )
+                        .map_err(|_| HostError::new("cli_path_invalid"))?;
+                    }
+                } else {
+                    b.model_config()?;
+                }
+                r.llm = Some(b.clone());
+                r.save(&root, &revision)?;
+                // Protect subscription quota on first switch from non-CLI to local CLI.
+                if !was_cli && b.source == Source::Cli && auto_compile.is_none() {
+                    store.state_db().set_auto_compile(false)?;
+                    current_auto_compile = false;
+                }
             }
-            // Note: when `binding` is None AND `auto_compile` is Some(flag) (e.g. toggling
-            // auto-compile before configuring an LLM), update `auto_compile` without touching `llm`.
             if let Some(flag) = auto_compile {
                 store.state_db().set_auto_compile(flag)?;
                 current_auto_compile = flag;
             }
         }
         "voice" => {
+            if binding.as_ref().is_some_and(|b| b.source == Source::Cli) {
+                return Err(HostError::new("model_configuration"));
+            }
             if let Some(b) = binding {
                 let next = b;
                 window
